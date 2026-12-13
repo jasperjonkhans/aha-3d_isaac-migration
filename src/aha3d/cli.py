@@ -11,20 +11,25 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 from . import oss_config as cfg
 from . import runtime as rt_helpers
-from .io import file_matches, read
+from .io import read
 
 IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff'})
 
 
 def _default_root() -> Path:
     env = os.environ.get('AHA3D_ROOT') or os.environ.get('INDOOR_PROJECT_ROOT')
-    return Path(env).resolve() if env else Path(__file__).resolve().parents[2]
+    if env:
+        return Path(env).resolve()
+    source = Path(__file__).resolve().parents[1]
+    if source.name == 'src' and (source.parent / 'pyproject.toml').is_file():
+        return source.parent
+    return Path.cwd()
 
 
 def _prompt(label: str, default: str | None = None) -> str:
@@ -107,6 +112,28 @@ def _print_table(rows: list[tuple[str, str]]) -> None:
         print(f'  {key:<{width}} : {value}')
 
 
+def _output_dir(run, override=None) -> Path:
+    """Keep extraction and Isaac artifacts fresh, including through directory aliases."""
+    out = Path(override or run['out']).resolve()
+    inputs = run['input']
+    if out.exists() and not out.is_dir():
+        raise ValueError(f'Output is not a directory: {out}')
+    if inputs.get('pi3x'):
+        if out.is_relative_to(Path(inputs['pi3x']).resolve()):
+            raise ValueError('Choose an output directory outside the prepared Pi3X bundle')
+        reserved = ('source_frames', 'isaac')
+    else:
+        frames = Path(inputs['frames'])
+        if (frames.is_dir() and out.is_relative_to(frames)) or (frames.is_file() and out == frames.parent):
+            raise ValueError('Choose an output directory separate from the source frames')
+        reserved = ('isaac',)
+    for name in reserved:
+        path = out / name
+        if path.is_symlink() or path.exists():
+            raise ValueError(f'Refusing to reuse {path}. Choose a fresh output directory.')
+    return out
+
+
 def _cmd_check_config(args, root: Path) -> int:
     if not args.config and not args.runtime:
         print('aha3d check-config: provide --config <run.json> and/or --runtime <runtime.json>', file=sys.stderr)
@@ -125,6 +152,11 @@ def _cmd_check_config(args, root: Path) -> int:
             errors.append(f'Failed to read run config: {exc}')
         else:
             errors.extend(run_errors)
+            if not run_errors:
+                try:
+                    _output_dir(run_cfg)
+                except (OSError, ValueError) as exc:
+                    errors.append(str(exc))
             if runtime_spec is None:
                 runtime_spec = run_cfg.get('runtime')
             if run_cfg:
@@ -132,8 +164,8 @@ def _cmd_check_config(args, root: Path) -> int:
                 rows += [
                     ('Scene name', str(run_cfg['name'])),
                     ('Output dir', str(run_cfg['out'])),
-                    ('Geometry', f'mode={geom["coverage_mode"]} objects={geom["object_coverage"]} '
-                                 f'rounds={geom["max_refinement_rounds"]} model={geom["model"]}'),
+                    ('Geometry', (f'mode={geom["coverage_mode"]} objects={geom["object_coverage"]} '
+                                  f'rounds={geom["max_refinement_rounds"]} model={geom["model"]}')),
                     ('Appearance', f'enabled={app["enabled"]} mode={app["mode"]} model={app["model"]}'),
                 ]
 
@@ -158,26 +190,20 @@ def _cmd_check_config(args, root: Path) -> int:
 
 
 def _cmd_prep(args, root: Path) -> int:
-    runtime_cfg = cfg.load_runtime(args.runtime, root, check_exists=not args.dry_run, for_prep=True)
-    pi3x = runtime_cfg.get('pi3x') or {}
+    overrides = {'repo': args.upstream, 'checkpoint': args.checkpoint}
+    runtime_cfg = cfg.load_runtime(args.runtime, root, check_exists=not args.dry_run, for_prep=True,
+                                   pi3x_overrides={k: str(v) for k, v in overrides.items() if v is not None})
+    pi3x = runtime_cfg['pi3x']
     python_bin = pi3x.get('python') or runtime_cfg['python']
 
-    upstream = args.upstream or pi3x.get('repo')
-    checkpoint = args.checkpoint or pi3x.get('checkpoint')
-    if not upstream:
+    if not pi3x.get('repo'):
         raise ValueError('Pi3X upstream repo is required (set runtime.pi3x.repo or pass --upstream)')
-    if not checkpoint:
+    if not pi3x.get('checkpoint'):
         raise ValueError('Pi3X checkpoint is required (set runtime.pi3x.checkpoint or pass --checkpoint)')
 
-    upstream_path, u_unres = cfg.resolve_path(root, str(upstream))
-    ckpt_path, c_unres = cfg.resolve_path(root, str(checkpoint))
-    if u_unres or c_unres:
-        raise ValueError(f'Unresolved environment variable in Pi3X path: {", ".join(u_unres + c_unres)}')
-
-    script = root / 'tools/pi3x/reconstruct.py'
-    if not script.is_file():
-        raise ValueError(f'Missing Pi3X script: {script}')
-
+    if args.out.is_symlink() or args.out.exists():
+        raise ValueError(f'Choose a new directory for the Pi3X bundle: {args.out}')
+    script = Path(__file__).resolve().parent / 'pi3x/reconstruct.py'
     cmd = [python_bin, str(script)]
     if args.image:
         cmd += ['--image', str(Path(args.image).resolve())]
@@ -186,8 +212,8 @@ def _cmd_prep(args, root: Path) -> int:
         flag = '--image' if source.suffix.lower() in IMAGE_SUFFIXES else '--video'
         cmd += [flag, str(source)]
     cmd += [
-        '--upstream', upstream_path,
-        '--checkpoint', ckpt_path,
+        '--upstream', pi3x['repo'],
+        '--checkpoint', pi3x['checkpoint'],
         '--output', str(Path(args.out).resolve()),
         '--num-frames', str(args.num_frames),
         '--pixel-limit', str(args.pixel_limit),
@@ -215,21 +241,11 @@ def _load_inputs(paths: dict, out: Path):
         manifest = Path(paths['frames'])
         if manifest.is_dir():
             manifest /= 'manifest.json'
-        return Inputs(manifest, paths['cameras'])
-
-    from .video_input import frames
-
-    meta, source = cfg.prepared_source(paths)
-    manifest = out / 'source_frames/manifest.json'
-    if not manifest.is_file():
+    else:
+        from .video_input import frames
+        manifest = out / 'source_frames/manifest.json'
         frames.extract(Path(paths['pi3x']) / 'inputs.json', manifest.parent)
-    data = Inputs(manifest, paths['cameras'])
-    if (Path(data.manifest['source']).resolve() != source
-            or not file_matches(source, meta.get('source_file'))
-            or not file_matches(source, data.manifest.get('source_file'))
-            or [frame['source_frame'] for frame in data.frames] != meta['frame_indices']):
-        raise ValueError('Prepared Pi3X/video frame identity changed')
-    return data
+    return Inputs(manifest, paths['cameras'])
 
 
 def _cmd_run(args, root: Path) -> int:
@@ -237,10 +253,7 @@ def _cmd_run(args, root: Path) -> int:
     runtime_spec = args.runtime if args.runtime is not None else run['runtime']
     runtime = cfg.load_runtime(runtime_spec, root, check_exists=not args.dry_run)
 
-    out = Path(args.out or run['out']).resolve()
-    bundle = run['input'].get('pi3x')
-    if bundle and out.is_relative_to(Path(bundle).resolve()):
-        raise ValueError('Choose an output directory outside the prepared Pi3X bundle')
+    out = _output_dir(run, args.out)
     gpu = args.gpus if args.gpus is not None else runtime['gpu']
     if gpu < 0:
         raise ValueError('--gpus must be a nonnegative GPU index')
@@ -283,7 +296,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         '--root', type=Path, default=_default_root(),
-        help='Project root directory (defaults to repo root or $AHA3D_ROOT)',
+        help='Project root ($AHA3D_ROOT, else source checkout or current directory for installed wheels)',
     )
     subs = parser.add_subparsers(dest='command', required=True)
 

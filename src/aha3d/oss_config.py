@@ -1,15 +1,16 @@
 """Public JSON configuration for native Isaac reconstruction and optional Pi3X prep."""
 from __future__ import annotations
 
+import math
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 from . import runtime as runtime_helpers
-from .io import read, write
+from .io import file_matches, read, write
 
 SCHEMA_VERSION = 1
 DEFAULT_RUNTIME_REL = 'configs/runtime.local.json'
@@ -125,7 +126,8 @@ def resolve_runtime_path(root: Path, spec: str | Path | None = None) -> Path:
     return root / 'configs' / f'{expanded}.local.json'
 
 
-def validate_runtime(runtime: dict, root: Path, *, check_exists: bool = True, for_prep: bool = False) -> tuple[dict, list[str]]:
+def validate_runtime(runtime: dict, root: Path, *, check_exists: bool = True, for_prep: bool = False,
+                     pi3x_overrides: dict | None = None) -> tuple[dict, list[str]]:
     """Resolve the executables and paths used by the requested command."""
     errors: list[str] = []
     if not isinstance(runtime, dict):
@@ -150,18 +152,21 @@ def validate_runtime(runtime: dict, root: Path, *, check_exists: bool = True, fo
         else:
             errors.append('runtime.pi3x: must be an object or null')
     if for_prep:
-        resolved['python'] = _resolve_field(root, runtime.get('python', sys.executable), 'runtime.python', errors,
-                                            check_exists=check_exists, kind='executable')
+        # A machine profile may have stale prep paths. Resolve only the selected inputs.
+        pi3x = (pi3x if isinstance(pi3x, dict) else {}) | (pi3x_overrides or {})
         resolved['pi3x'] = {}
-        if isinstance(pi3x, dict):
-            for key, kind in (('python', 'executable'), ('repo', 'dir'), ('checkpoint', 'file')):
-                if pi3x.get(key) is not None:
-                    resolved['pi3x'][key] = _resolve_field(root, pi3x[key], f'runtime.pi3x.{key}', errors,
-                                                          check_exists=check_exists, kind=kind)
+        if pi3x.get('python') is None:
+            resolved['python'] = _resolve_field(root, runtime.get('python', sys.executable), 'runtime.python', errors,
+                                                check_exists=check_exists, kind='executable')
+        for key, kind in (('python', 'executable'), ('repo', 'dir'), ('checkpoint', 'file')):
+            if pi3x.get(key) is not None:
+                resolved['pi3x'][key] = _resolve_field(root, pi3x[key], f'runtime.pi3x.{key}', errors,
+                                                      check_exists=check_exists, kind=kind)
     return resolved, errors
 
 
-def load_runtime(path_or_name: str | Path | None, root: Path, *, check_exists: bool = False, for_prep: bool = False) -> dict:
+def load_runtime(path_or_name: str | Path | None, root: Path, *, check_exists: bool = False,
+                 for_prep: bool = False, pi3x_overrides: dict | None = None) -> dict:
     """Load, validate, and resolve a runtime JSON profile."""
     source = resolve_runtime_path(root, path_or_name)
     if not source.is_file():
@@ -169,7 +174,8 @@ def load_runtime(path_or_name: str | Path | None, root: Path, *, check_exists: b
             f'Runtime config not found: {source}\n'
             f'Run `aha3d init` to generate {DEFAULT_RUNTIME_REL} or pass --runtime <path>.'
         )
-    resolved, errors = validate_runtime(read(source), root, check_exists=check_exists, for_prep=for_prep)
+    resolved, errors = validate_runtime(read(source), root, check_exists=check_exists, for_prep=for_prep,
+                                        pi3x_overrides=pi3x_overrides)
     if errors:
         raise ValueError(f'Invalid runtime config ({source}):\n  - ' + '\n  - '.join(errors))
     return resolved
@@ -221,21 +227,21 @@ def validate_run_config(run: dict, root: Path, *, check_exists: bool = False) ->
                 kind = {'pi3x': 'dir', 'frames': 'manifest'}.get(key, 'file')
                 inputs[key] = _resolve_field(root, raw_input[key], f'run.input.{key}', errors,
                                              check_exists=check_exists, kind=kind)
-        if inputs.get('pi3x'):
+        if inputs.get('pi3x') and (inputs.get('frames') or inputs.get('cameras')):
+            errors.append('run.input: pi3x supplies its own frames and cameras')
+        elif inputs.get('pi3x'):
             bundle = Path(inputs['pi3x'])
-            if not inputs.get('cameras'):
-                cameras = bundle / 'cameras.json'
-                inputs['cameras'] = str(cameras)
-                if check_exists and not cameras.is_file():
-                    errors.append(f'run.input.pi3x: missing {cameras}')
+            inputs['cameras'] = str(bundle / 'cameras.json')
             reference = bundle / 'reference_samples.npz'
             if not inputs.get('reference') and reference.is_file():
                 inputs['reference'] = str(reference)
-            if check_exists and not inputs.get('frames'):
+            if check_exists:
                 try:
-                    prepared_source(inputs)
-                except (OSError, ValueError) as exc:
+                    _check_prepared_source(inputs)
+                except (OSError, ValueError, OverflowError) as exc:
                     errors.append(f'run.input.pi3x: {exc}')
+        elif inputs.get('video'):
+            errors.append('run.input.video: only supported to verify a prepared pi3x source')
         elif not (inputs.get('frames') and inputs.get('cameras')):
             errors.append('run.input: provide either (frames + cameras) or a prepared pi3x bundle directory')
 
@@ -273,8 +279,12 @@ def validate_run_config(run: dict, root: Path, *, check_exists: bool = False) ->
             'geometry': geometry, 'appearance': appearance}, errors
 
 
-def prepared_source(inputs: dict) -> tuple[dict, Path]:
-    """Read and validate the metadata that identifies a prepared bundle's source media."""
+def _valid_size(size) -> bool:
+    return isinstance(size, list) and len(size) == 2 and all(type(n) is int and n > 0 for n in size)
+
+
+def _check_prepared_source(inputs: dict) -> None:
+    """Check that the bundle identifies the same observations before decoding any video."""
     path = Path(inputs['pi3x']) / 'inputs.json'
     meta = read(path)
     if not isinstance(meta, dict) or not _is_nonempty_str(meta.get('source')):
@@ -282,9 +292,32 @@ def prepared_source(inputs: dict) -> tuple[dict, Path]:
     source = Path(meta['source']).resolve()
     if not source.is_file():
         raise ValueError(f'Source media not found at {source}')
+    if not file_matches(source, meta.get('source_file')):
+        raise ValueError('Source file differs from the Pi3X bundle')
     if inputs.get('video') and Path(inputs['video']).resolve() != source:
         raise ValueError('Configured video differs from the prepared Pi3X source')
-    return meta, source
+
+    indices = meta.get('frame_indices')
+    if (not isinstance(indices, list) or not indices or any(type(i) is not int or i < 0 for i in indices)
+            or indices != sorted(set(indices))):
+        raise ValueError('Expected ascending, unique, nonnegative frame_indices')
+    times = meta.get('timestamps_seconds')
+    if (not isinstance(times, list) or len(times) != len(indices)
+            or any(type(t) not in (int, float) or not math.isfinite(t) for t in times)):
+        raise ValueError('Expected one finite timestamps_seconds entry per frame')
+    if not _valid_size(meta.get('original_size_wh')):
+        raise ValueError('Expected positive integer original_size_wh')
+
+    cameras = read(inputs['cameras'])
+    rows = cameras.get('frames') if isinstance(cameras, dict) else None
+    if (not isinstance(rows, list) or len(rows) != len(indices) or
+            any(not isinstance(row, dict) or type(row.get('source_frame')) is not int or row['source_frame'] != i
+                for row, i in zip(rows, indices))):
+        raise ValueError('Camera frame identity/order differs from Pi3X frame_indices')
+    if 'processed_size_wh' in meta and any('intrinsics_source' not in row for row in rows):
+        size = meta['processed_size_wh']
+        if not _valid_size(size) or size != cameras.get('processed_size_wh'):
+            raise ValueError('Expected matching processed_size_wh in inputs.json and cameras.json')
 
 
 def load_run_config(path: str | Path, root: Path, *, check_exists: bool = False) -> dict:

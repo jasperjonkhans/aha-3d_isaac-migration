@@ -8,8 +8,10 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
+# Load our stdlib-only helpers, then leave NumPy and torch to the Pi3X interpreter.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from aha3d.io import file_record
+sys.path.pop(0)
 
 
 def write_reference_samples(path, points, rgb, valid, frame_ids, transform):
@@ -47,7 +49,7 @@ def main():
     from PIL import Image
     import torch
     from safetensors.torch import load_file
-    from geometry import world_alignment
+    from aha3d.pi3x.geometry import world_alignment
     if not torch.cuda.is_available():parser.error('Reconstruction requires a visible CUDA GPU')
     sys.path.insert(0,str(args.upstream.resolve()))
     from pi3.models.pi3x import Pi3X

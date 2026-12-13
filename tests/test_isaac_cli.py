@@ -1,14 +1,16 @@
 """CPU-only coverage of the public Isaac CLI, including real input normalization."""
 import json
 import os
-from pathlib import Path
+import subprocess
 import sys
+from pathlib import Path
 from types import ModuleType
 
 import numpy as np
-from PIL import Image
 import pytest
+from PIL import Image
 
+import aha3d.pi3x
 from aha3d.cli import main
 from aha3d.io import file_record
 from aha3d.video_input.fixed_inputs import Inputs
@@ -69,7 +71,7 @@ def cli(root, *args):
 
 
 def test_run_hands_real_positional_calibration_to_isaac(project, controller, capsys):
-    root, runtime, run, data = project
+    root, _, run, data = project
     calls, _ = controller
     data['geometry'] = {'model': 'geometry-test', 'reasoning_effort': 'low', 'task_instructions': 'Keep the desk.'}
     data['appearance'] = {'model': 'appearance-test', 'reasoning_effort': 'medium'}
@@ -97,7 +99,7 @@ def test_run_hands_real_positional_calibration_to_isaac(project, controller, cap
 
 
 def test_dry_run_and_run_resolve_same_overrides(project, controller, capsys):
-    root, runtime, run, data = project
+    root, runtime, run, _ = project
     calls, stub = controller
     args = ('run', '--config', run, '--runtime', runtime, '--out', root / 'custom', '--stage', 'geometry',
             '--model', 'test-model', '--rounds', '0', '--gpus', '7', '--object-coverage', 'main',
@@ -120,10 +122,9 @@ def test_dry_run_and_run_resolve_same_overrides(project, controller, capsys):
     assert json.loads(capsys.readouterr().out)['status'] == 'failed'
 
 
-@pytest.mark.parametrize('bundled_reference', [False, True])
-def test_run_extracts_a_prepared_pi3x_image_without_pi3x_runtime(project, controller, capsys, bundled_reference):
+@pytest.fixture
+def prepared(project):
     root, _, run, data = project
-    calls, _ = controller
     source = root / 'rgb/3.png'
     bundle = root / 'bundle'
     meta = {
@@ -134,11 +135,18 @@ def test_run_extracts_a_prepared_pi3x_image_without_pi3x_runtime(project, contro
     write_json(bundle / 'cameras.json', {'calibration_mode': 'per_frame', 'frames': [
         {'source_frame': 0, 'intrinsics_source': [[18, 0, 5], [0, 15, 3], [0, 0, 1]], 'c2w': np.eye(4).tolist()},
     ]})
+    data['input'] = {'pi3x': 'bundle'}
+    write_json(run, data)
+    return root, run, data, source, bundle, meta
+
+
+@pytest.mark.parametrize('bundled_reference', [False, True])
+def test_run_extracts_a_prepared_pi3x_image_without_pi3x_runtime(prepared, controller, capsys, bundled_reference):
+    root, run, data, source, bundle, meta = prepared
+    calls, _ = controller
     reference = bundle / 'reference_samples.npz' if bundled_reference else None
     if reference:
         np.savez(reference, points=np.zeros((1, 3)))
-    data['input'] = {'pi3x': 'bundle'}
-    write_json(run, data)
     assert cli(root, 'check-config', '--config', run) == 0
     assert 'Status: OK' in capsys.readouterr().out
     out = root / data['out']
@@ -158,6 +166,144 @@ def test_run_extracts_a_prepared_pi3x_image_without_pi3x_runtime(project, contro
     assert cli(root, 'run', '--config', run, '--out', bundle / 'run') == 1
     assert 'outside the prepared Pi3X bundle' in capsys.readouterr().err
     assert not calls and not (bundle / 'run').exists()
+
+
+@pytest.mark.parametrize('extra', [
+    {'frames': 'rgb'},
+    {'cameras': 'cameras.json'},
+    {'frames': 'rgb/manifest.json', 'cameras': 'cameras.json'},
+])
+def test_rejects_mixed_bundle_and_calibrated_sources(prepared, controller, capsys, extra):
+    root, run, data, *_ = prepared
+    data['input'].update(extra)
+    write_json(run, data)
+    assert cli(root, 'check-config', '--config', run) == 1
+    assert 'pi3x supplies its own frames and cameras' in capsys.readouterr().out
+    for flags in ([], ['--dry-run']):
+        assert cli(root, 'run', '--config', run, *flags) == 1
+        assert 'pi3x supplies its own frames and cameras' in capsys.readouterr().err
+    assert not controller[0] and not (root / data['out']).exists()
+
+
+def test_video_verifies_bundle_source_and_cannot_be_ignored_with_frames(prepared, controller, capsys):
+    root, run, data, source, bundle, _ = prepared
+    data['input'] = {'frames': 'rgb', 'cameras': 'cameras.json', 'video': str(source)}
+    write_json(run, data)
+    assert cli(root, 'run', '--config', run) == 1
+    assert 'run.input.video' in capsys.readouterr().err
+    data['input'] = {'pi3x': 'bundle', 'video': 'rgb/10.png'}
+    write_json(run, data)
+    assert cli(root, 'run', '--config', run) == 1
+    assert 'differs from the prepared Pi3X source' in capsys.readouterr().err
+    assert not controller[0] and not (root / data['out']).exists()
+    (bundle / 'reference_samples.npz').touch()
+    reference = root / 'custom.npz'
+    reference.touch()
+    data['input'].update(video=str(source), reference=reference.name)
+    write_json(run, data)
+    assert cli(root, 'run', '--config', run) == 0
+    assert controller[0].pop()[-1] == reference
+
+
+@pytest.mark.parametrize(('field', 'value'), [
+    ('frame_indices', None), ('frame_indices', [True]), ('timestamps_seconds', None),
+    ('timestamps_seconds', ['0']), ('timestamps_seconds', [float('inf')]), ('original_size_wh', None),
+])
+def test_invalid_pi3x_metadata_fails_before_extraction(prepared, controller, capsys, field, value):
+    root, run, data, _, bundle, meta = prepared
+    meta[field] = value
+    write_json(bundle / 'inputs.json', meta)
+    assert cli(root, 'check-config', '--config', run) == 1
+    assert field in capsys.readouterr().out
+    assert cli(root, 'run', '--config', run) == 1
+    assert field in capsys.readouterr().err
+    assert not controller[0] and not (root / data['out']).exists()
+
+
+def test_pi3x_processed_raster_must_match_raw_camera_calibration(prepared, controller, capsys):
+    root, run, data, _, bundle, meta = prepared
+    write_json(bundle / 'inputs.json', meta | {'processed_size_wh': [28, 14]})
+    cameras = json.loads((bundle / 'cameras.json').read_text())
+    row = cameras['frames'][0]
+    row['intrinsics'] = row.pop('intrinsics_source')
+    cameras['processed_size_wh'] = [14, 14]
+    write_json(bundle / 'cameras.json', cameras)
+    assert cli(root, 'check-config', '--config', run) == 1
+    assert 'processed_size_wh' in capsys.readouterr().out
+    assert cli(root, 'run', '--config', run) == 1
+    assert 'processed_size_wh' in capsys.readouterr().err
+    assert not controller[0] and not (root / data['out']).exists()
+
+
+def test_pi3x_video_decodes_only_selected_native_frames(project, controller):
+    import cv2
+
+    root, _, run, data = project
+    source = root / 'video.avi'
+    writer = cv2.VideoWriter(str(source), cv2.VideoWriter_fourcc(*'MJPG'), 10, (32, 24))
+    try:
+        assert writer.isOpened()
+        for value in (0, 100, 200):
+            writer.write(np.full((24, 32, 3), value, np.uint8))
+    finally:
+        writer.release()
+    before = source.read_bytes()
+    bundle = root / 'bundle'
+    write_json(bundle / 'inputs.json', {
+        'source': str(source), 'source_file': file_record(source), 'frame_indices': [0, 2],
+        'timestamps_seconds': [0.0, 0.2], 'source_kind': 'video', 'source_fps': 10, 'source_frame_count': 3,
+        'original_size_wh': [32, 24], 'processed_size_wh': [28, 14],
+    })
+    write_json(bundle / 'cameras.json', {
+        'calibration_mode': 'per_frame', 'processed_size_wh': [28, 14],
+        'frames': [{'source_frame': i, 'intrinsics': [[23, 0, 13.5], [0, 14, 6.5], [0, 0, 1]],
+                    'c2w': np.eye(4).tolist()} for i in (0, 2)],
+    })
+    data['input'] = {'pi3x': 'bundle', 'video': 'video.avi'}
+    write_json(run, data)
+    assert cli(root, 'run', '--config', run) == 0
+    inputs = controller[0].pop()[0]
+    assert inputs.size == (32, 24)
+    assert [row['source_frame'] for row in inputs.frames] == [0, 2]
+    assert [row['timestamp_seconds'] for row in inputs.frames] == [0.0, 0.2]
+    for row, expected in zip(inputs.frames, (0, 200)):
+        with Image.open(row['path']) as frame:
+            assert abs(float(np.asarray(frame).mean()) - expected) < 3
+    assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize('name', ['source_frames', 'isaac'])
+@pytest.mark.parametrize('dangling', [False, True])
+def test_run_rejects_output_links_before_extraction(prepared, controller, capsys, name, dangling):
+    root, run, data, _, bundle, _ = prepared
+    out = root / data['out']
+    out.mkdir(parents=True)
+    (out / name).symlink_to(bundle / 'unwanted' if dangling else bundle, target_is_directory=True)
+    before = {path: path.read_bytes() for path in bundle.iterdir()}
+    assert cli(root, 'check-config', '--config', run) == 1
+    assert str(out / name) in capsys.readouterr().out
+    assert cli(root, 'run', '--config', run) == 1
+    assert str(out / name) in capsys.readouterr().err
+    assert {path: path.read_bytes() for path in bundle.iterdir()} == before
+    assert not controller[0] and list(out.iterdir()) == [out / name]
+
+
+def test_run_never_reuses_an_extracted_manifest(prepared, controller, capsys):
+    root, run, data, _, bundle, _ = prepared
+    extraction = root / data['out'] / 'source_frames'
+    extraction.mkdir(parents=True)
+    (extraction / 'manifest.json').symlink_to(bundle / 'inputs.json')
+    assert cli(root, 'run', '--config', run) == 1
+    assert str(extraction) in capsys.readouterr().err
+    assert not controller[0] and (extraction / 'manifest.json').is_symlink()
+
+
+def test_run_rejects_output_aliases_into_original_inputs(project, controller, capsys):
+    root, _, run, _ = project
+    (root / 'alias').symlink_to(root / 'rgb', target_is_directory=True)
+    assert cli(root, 'run', '--config', run, '--out', root / 'alias/run') == 1
+    assert 'separate from the source frames' in capsys.readouterr().err
+    assert not controller[0] and not (root / 'rgb/run').exists()
 
 
 def test_run_rejects_misaligned_camera_slots(project, controller, capsys):
@@ -230,13 +376,38 @@ def test_init_scaffolds_native_profiles(project, monkeypatch):
     assert 'shell_stage' not in run['geometry'] and 'export_browser' not in run
 
 
+def test_wheel_default_root_is_the_working_directory(project, monkeypatch, capsys):
+    root, _, _, _ = project
+    installed = root / 'venv/lib/python3.12/site-packages/aha3d/cli.py'
+    monkeypatch.setattr('aha3d.cli.__file__', str(installed))
+    monkeypatch.setattr('aha3d.oss_config.shutil.which', lambda _: None)
+    for key in ('AHA3D_ROOT', 'INDOOR_PROJECT_ROOT'):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(root)
+    assert main(['init', '--non-interactive', '--out', 'configs/other.local.json',
+                 '--scaffold-run', 'runs/room/run.json']) == 0
+    assert (root / 'configs/other.local.json').is_file()
+    assert not (installed.parents[2] / 'configs').exists()
+    assert main(['check-config', '--config', 'run.json']) == 0
+    capsys.readouterr()
+    assert main(['run', '--config', 'runs/room/run.json', '--dry-run']) == 0
+    assert json.loads(capsys.readouterr().out)['out'] == str(root / 'runs/room')
+    monkeypatch.chdir(root / 'rgb')
+    monkeypatch.setenv('AHA3D_ROOT', str(root))
+    assert main(['check-config', '--config', '../run.json']) == 0
+
+
 def test_prep_dispatch_and_preview_do_not_require_isaac(project, capsys, monkeypatch):
     root, runtime, _, _ = project
     monkeypatch.delenv('ISAAC_PYTHON')
     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '2')
-    script = root / 'tools/pi3x/reconstruct.py'
-    script.parent.mkdir(parents=True)
-    script.touch()
+    script = Path(aha3d.pi3x.__file__).with_name('reconstruct.py')
+    subprocess.run([sys.executable, '-I', '-S', str(script), '--help'], capture_output=True, check=True)
+    (root / 'pi3x').mkdir()
+    (root / 'weights.pt').touch()
+    profile = json.loads(runtime.read_text())
+    profile['pi3x'] = {'repo': '${TEST_UNSET_PI3X_REPO}', 'checkpoint': 'absent'}
+    write_json(runtime, profile)
     args = ('prep', '--video', root / 'rgb/3.png', '--runtime', runtime,
             '--upstream', 'pi3x', '--checkpoint', 'weights.pt', '--out', root / 'bundle')
     assert cli(root, *args, '--dry-run') == 0
@@ -256,4 +427,13 @@ def test_prep_dispatch_and_preview_do_not_require_isaac(project, capsys, monkeyp
     monkeypatch.setattr('aha3d.cli.subprocess.run', run_pi3x)
     assert cli(root, *args) == 0
     assert spawned == [(plan['command'], root, '2', True)]
+    profile['python'] = 'stale-host-python'
+    profile['pi3x']['python'] = 'isaac/isaac-python.sh'
+    write_json(runtime, profile)
+    assert cli(root, *args) == 0
+    assert spawned[-1][0][0] == str(root / 'isaac/isaac-python.sh')
     assert not (root / 'bundle').exists()
+    (root / 'bundle').symlink_to(root / 'rgb/unwanted', target_is_directory=True)
+    assert cli(root, *args) == 1
+    assert 'new directory for the Pi3X bundle' in capsys.readouterr().err
+    assert len(spawned) == 2 and not (root / 'rgb/unwanted').exists()
