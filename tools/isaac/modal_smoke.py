@@ -31,7 +31,7 @@ FILES = (
     "src/aha3d/isaac/scene.py",
     "src/aha3d/isaac/runner.py",
     "src/aha3d/isaac/kit.py",
-    "tests/isaac_kit_smoke.py",
+    "src/aha3d/isaac/smoke.py",
 )
 IMAGE = "nvcr.io/nvidia/isaac-sim:6.2.0"
 SETUP = [
@@ -54,10 +54,10 @@ COMMAND = (
 umask 077
 stage=$(mktemp -d)
 timeout 30s tar -xf - --no-same-owner -C "$stage"
-export HOME=/isaac-sim PYTHONPATH="$stage/src" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+export HOME=/isaac-sim PYTHONPATH="$stage/src" PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 export PYTHONOPTIMIZE=0 ACCEPT_EULA=Y OMNI_KIT_ACCEPT_EULA=YES
 unset PRIVACY_CONSENT PRIVACY_USERID
-exec ./python.sh -u "$stage/tests/isaac_kit_smoke.py" "$stage/results" </dev/null
+exec ./python.sh -u -m aha3d.isaac.smoke "$stage/results" </dev/null
 """,
 )
 

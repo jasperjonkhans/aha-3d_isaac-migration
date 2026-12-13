@@ -74,7 +74,8 @@ def _scripted_turns(monkeypatch, selection):
     }
     calls = {}
 
-    def turn(thread, directory, record, text, attached):
+    def turn(thread, directory, record, text, attached, *, before_dispatch=None):
+        assert before_dispatch is None
         record['attempts'].append({})
         name = record['name']
         calls[name] = attached

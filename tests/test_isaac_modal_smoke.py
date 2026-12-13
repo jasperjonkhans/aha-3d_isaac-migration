@@ -2,6 +2,8 @@
 
 import io
 import json
+import os
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -14,7 +16,7 @@ import pytest
 
 FILES = (
     "src/aha3d/__init__.py", "src/aha3d/isaac/__init__.py", "src/aha3d/isaac/scene.py",
-    "src/aha3d/isaac/runner.py", "src/aha3d/isaac/kit.py", "tests/isaac_kit_smoke.py",
+    "src/aha3d/isaac/runner.py", "src/aha3d/isaac/kit.py", "src/aha3d/isaac/smoke.py",
 )
 LAUNCH = ["--launch-once", "--eula-already-accepted"]
 PASS = "".join(
@@ -60,6 +62,61 @@ def test_only_regular_git_blobs_from_current_head(tool):
     git(root, "commit", "-qam", "Replace module with a symlink")
     with pytest.raises(ValueError, match="regular file"):
         tool.payload()
+
+
+def test_committed_smoke_archive_runs_packaged_entrypoint(tool, tmp_path):
+    pytest.importorskip("pxr.Usd")
+    source = Path(__file__).resolve().parents[1]
+    for name in FILES:
+        (tool.ROOT / name).write_bytes((source / name).read_bytes())
+    git(tool.ROOT, "commit", "-qam", "Synthetic checkout with actual smoke sources")
+    _, data = tool.payload()
+
+    image = tmp_path / "isaac-sim"
+    image.mkdir()
+    python = image / "python.sh"
+    python.write_text('#!/bin/sh\nunset ACCEPT_EULA OMNI_KIT_ACCEPT_EULA\nexport PYTHONPATH="$PYTHONPATH:$PWD"\n'
+                      f'exec {shlex.quote(sys.executable)} "$@"\n')
+    python.chmod(0o700)
+    (image / "isaacsim.py").write_text('''
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+from PIL import Image, ImageDraw
+from pxr import Usd
+
+from aha3d.isaac import kit
+from aha3d.isaac.smoke import _MARKERS, _VIEW_OFFSETS
+
+
+def draw_markers(app, stage, true_path, view, output):
+    image = Image.new("RGB", (view["width"], view["height"]))
+    draw = ImageDraw.Draw(image)
+    (fx, _, cx), (_, fy, cy), _ = view["K"]
+    for position, color, _, _ in _MARKERS:
+        x, y, z = [a - b for a, b in zip(position, _VIEW_OFFSETS[view["slot"]])]
+        u, v = round(fx * x / z + cx), round(fy * y / z + cy)
+        draw.ellipse((u - 4, v - 4, u + 4, v + 4), fill=color)
+    image.save(output)
+
+
+def SimulationApp(config):
+    assert config["headless"] and __debug__
+    assert Path(kit.__file__).is_relative_to(os.environ["PYTHONPATH"].split(os.pathsep)[0])
+    kit._new_stage = Usd.Stage.CreateInMemory
+    kit._render_view = draw_markers
+    return SimpleNamespace(close=lambda **_: None)
+''')
+    # Exercise the actual archive extraction and Python command without invoking Modal or Kit.
+    result = subprocess.run(["/bin/bash", "-euc", tool.COMMAND[-1]], cwd=image, input=data,
+                            env={"PATH": os.defpath, "TMPDIR": str(tmp_path)}, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr.decode()
+    errors = tool.evidence(result.returncode, result.stdout.decode())
+    assert set(errors) == {"7-red", "7-blue", "2-red", "2-blue"}
+    assert all(0 <= error < 1 for error in errors.values())
+    (edited,) = tmp_path.glob("*/results/scene_edited.usda")
+    assert edited.read_text().startswith("#usda 1.0")
 
 
 def test_default_is_local_and_launch_requires_consent(tool, capsys):

@@ -17,6 +17,7 @@ pipeline = ["scipy>=1.10,<2", "imageio-ffmpeg>=0.5", "trimesh>=4", "embreex>=4"]
 metrics = ["open-clip-torch", "lpips", "torch", "torchvision", "Pillow>=10"]
 reference = ["numpy>=1.24", "scipy>=1.10,<2", "Pillow>=10", "open3d>=0.18", "opencv-python-headless>=4.10"]
 dev = ["aha3d[pipeline]"]
+modal = ["modal==1.7.0"]
 
 docs = ["mkdocs-material>=9.5,<10"]
 

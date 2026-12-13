@@ -14,9 +14,9 @@ This document defines the engineering standards and operating guidelines for con
 
 When a user asks to configure AHA-3D on their machine or launch a reconstruction run, follow [.agents/skills/aha3d-reconstruct/SKILL.md](.agents/skills/aha3d-reconstruct/SKILL.md) through setup and execution.
 
-1. Check `configs/runtime.local.json` for the Isaac Sim 6.2 Python executable and NVIDIA GPU index. Configure Pi3X only for raw input preparation. Generate missing profiles with `aha3d init`.
+1. For local rendering, check `configs/runtime.local.json` for the Isaac Sim 6.2 Python executable and NVIDIA GPU index. Generate a missing local profile with `aha3d init`. Configure Pi3X only for raw input preparation.
 2. Scaffold or update a per-scene `run.json` based on `configs/run.example.json`. Use a prepared Pi3X bundle or calibrated frames with cameras.
-3. Validate with `aha3d check-config --config <run.json>` and preview with `aha3d run --config <run.json> --dry-run` before running expensive stages.
+3. Validate with `aha3d check-config --config <run.json>` and preview with `aha3d run --config <run.json> --dry-run` before running expensive stages. For [Modal](docs/SETUP.md#render-on-modal), skip the local renderer profile, add `--modal` to both commands, and obtain owner approval before any paid run.
 
 ## Development
 

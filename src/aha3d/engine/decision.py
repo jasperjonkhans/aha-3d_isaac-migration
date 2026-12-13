@@ -282,10 +282,13 @@ class AppServer:
         with self.transcript.open('a') as stream:
             stream.write(json.dumps(dict(at=now(), direction=direction, message=message)) + '\n')
 
-    def send(self, message):
+    def send(self, message, *, before_dispatch=None):
         self.log('out', message)
+        packet = (json.dumps(message) + '\n').encode()
+        if before_dispatch is not None:
+            before_dispatch()
         try:
-            self.process.stdin.write((json.dumps(message) + '\n').encode())
+            self.process.stdin.write(packet)
             self.process.stdin.flush()
         except BrokenPipeError as error:
             raise DecisionError('codex app-server closed its input; see %s.stderr' % self.transcript) from error
@@ -316,9 +319,9 @@ class AppServer:
         if sink is not None and 'method' in message:
             sink(message)
 
-    def request(self, method, params, *, timeout=600, sink=None):
+    def request(self, method, params, *, timeout=600, sink=None, before_dispatch=None):
         number = next(self.ids)
-        self.send(dict(id=number, method=method, params=params))
+        self.send(dict(id=number, method=method, params=params), before_dispatch=before_dispatch)
         deadline = time.monotonic() + timeout
         while True:
             message = self.read(deadline)
@@ -332,7 +335,8 @@ class AppServer:
 
     def turn(self, thread, text, images, schema, effort, timeout, *, model=None,
              max_answer_chars=None, max_json_whitespace_chars=2048,
-             max_json_trailing_whitespace_chars=512, progress=None, idle_timeout=None, usage_guard=None, service_tier=None):
+             max_json_trailing_whitespace_chars=512, progress=None, idle_timeout=None, usage_guard=None, service_tier=None,
+             before_dispatch=None):
         """Run one guarded decision turn. Interrupts never yield a partial success."""
         from aha3d.engine.answer_guard import AnswerGuard
         guard = AnswerGuard(max_answer_chars,max_json_whitespace_chars,max_json_trailing_whitespace_chars)
@@ -388,7 +392,8 @@ class AppServer:
             if reason and identity is not None: abort(reason)
 
         deadline = time.monotonic() + timeout
-        result = self.request('turn/start', params, timeout=min(600,timeout), sink=receive)
+        result = self.request('turn/start', params, timeout=min(600,timeout), sink=receive,
+                              before_dispatch=before_dispatch)
         returned_id = result['turn']['id']
         if identity is not None and identity != returned_id:
             raise DecisionError('turn/start response identity differs from streamed decision')
@@ -793,7 +798,7 @@ class Thread:
                 if self.server is None or not self.server.alive():
                     self._release_producer_lock()
 
-    def _turn(self, call, record, text, images):
+    def _turn(self, call, record, text, images, *, before_dispatch=None):
         started = time.monotonic()
         text_bytes = len(text.encode('utf-8'))
         schema_bytes = (call / 'schema.json').stat().st_size
@@ -811,7 +816,7 @@ class Thread:
             if self.state['transport'] == 'tool':
                 answer = self._tool_turn(call, record, text, images)
             elif self.state['transport'] == 'app-server':
-                answer = self._app_turn(call, record, text, images)
+                answer = self._app_turn(call, record, text, images, before_dispatch=before_dispatch)
             else:
                 answer = self._exec_turn(call, record, text, images)
             payload['status'] = 'completed'
@@ -891,7 +896,7 @@ class Thread:
             arguments = json.loads(arguments)
         return arguments.get('answer_json', '')
 
-    def _app_turn(self, call, record, text, images):
+    def _app_turn(self, call, record, text, images, *, before_dispatch=None):
         """One paid turn in the stage's app-server process; retries only service-capacity refusals."""
         original_text = text
         for wait in (*self.waits, None):
@@ -932,6 +937,8 @@ class Thread:
                     'A budget stop never establishes acceptance. The host enforces this budget.')
                 (call / ('prompt_%02d.md' % number)).write_text(text)
             controls = dict(self.answer_limits)
+            if before_dispatch is not None:
+                controls['before_dispatch'] = before_dispatch
             if self.budget:
                 controls['usage_guard'] = self.budget.stream_guard(ticket)
                 controls['service_tier'] = self.budget.policy.get('service_tier')
@@ -1061,14 +1068,16 @@ class Thread:
             self._save()
 
     def ask(self, name, prompt, schema, *, images=(), validate=None, corrections=1, model=None, resync=False,
-            response_instructions='', payload_schema=None):
-        """Return the validated answer of decision NAME; a validated answer is never paid for again."""
+            response_instructions='', payload_schema=None, before_dispatch=None):
+        """Return the validated answer; before_dispatch may veto each new app-server turn."""
         with self._producer():
             return self._ask(name, prompt, schema, images, validate, corrections, model, resync,
-                             response_instructions, payload_schema)
+                             response_instructions, payload_schema, before_dispatch)
 
     def _ask(self, name, prompt, schema, images, validate, corrections, model, resync,
-             response_instructions, payload_schema):
+             response_instructions, payload_schema, before_dispatch):
+        if before_dispatch is not None and self.state['transport'] != 'app-server':
+            raise DecisionError('before_dispatch requires app-server transport')
         managed = self.state.get('host_managed_reconstruction')
         instructions = self.state.get('tool_instructions') if self.state.get('local_tools') else None
         # Opt-in (enable_local_tools resend=...): instructions only when due, per attempt below.
@@ -1133,7 +1142,7 @@ class Thread:
             if once:
                 text = self._instructed(name, text)
             try:
-                answer = self._turn(call, record, text, attached)
+                answer = self._turn(call, record, text, attached, before_dispatch=before_dispatch)
                 if managed and instructions and text.startswith(instructions + '\n'):
                     self.state['instructions_delivered_to'] = self.thread_id
             except (DecisionError, BudgetStop) as exc:

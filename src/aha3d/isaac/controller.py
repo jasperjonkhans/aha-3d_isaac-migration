@@ -1,10 +1,12 @@
 """Bounded AHA-3D reconstruction from calibrated observations to editable Isaac USD."""
 import json
 import re
+from collections.abc import Callable
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 
-from aha3d.engine.decision import NO_TOOLS, UNUSED_FEATURES, Thread, ask_payload
+from aha3d.engine.decision import NO_TOOLS, UNUSED_FEATURES, DecisionError, Thread, ask_payload
 from aha3d.io import write
 from aha3d.oss_config import (
     DEFAULT_APPEARANCE_MODEL,
@@ -146,11 +148,15 @@ def _settings(geometry, appearance):
     return rounds
 
 
-def reconstruct(inputs, out, *, isaac_python, gpu, geometry, appearance, reference=None):
+def reconstruct(inputs, out, *, isaac_python, gpu, geometry, appearance, reference=None,
+                evaluate_revision: Callable[[dict, Path], dict] | None = None,
+                check_render_budget: Callable[[], None] | None = None):
     """Evaluate new immutable revisions; publish a result only after model review."""
     rounds = _settings(geometry, appearance)
     if type(gpu) is not int or gpu < 0:
         raise ValueError('gpu must be a nonnegative integer')
+    if evaluate_revision is None:
+        evaluate_revision = partial(_evaluate, isaac_python=isaac_python, gpu=gpu)
     run = Path(out).resolve() / 'isaac'
     run.mkdir(parents=True, exist_ok=False)
     views, sources = prepare_views(inputs, run / 'source')
@@ -171,8 +177,7 @@ def reconstruct(inputs, out, *, isaac_python, gpu, geometry, appearance, referen
         directory = run / revision
         directory.mkdir()
         write(directory / 'proposal.json', scene)
-        receipt = _evaluate(dict(revision=revision, scene=scene, views=views), directory,
-                            isaac_python=isaac_python, gpu=gpu)
+        receipt = evaluate_revision(dict(revision=revision, scene=scene, views=views), directory)
         candidate = dict(stage=stage, **comparison_evidence(receipt, revision, directory, views, sources))
         write(directory / 'evidence.json', candidate)
         history.append(candidate)
@@ -224,6 +229,15 @@ def reconstruct(inputs, out, *, isaac_python, gpu, geometry, appearance, referen
             context, images = _attach_candidates(best)
             layout = [dict((key, value) for key, value in obj.items() if key not in ('vertices', 'faces'))
                       for obj in base_scene['objects']]
+
+            def before_dispatch():
+                try:
+                    check_render_budget()
+                except TimeoutError as error:
+                    raise DecisionError(str(error)) from error
+
+            if check_render_budget is not None:
+                check_render_budget()
             look = ask_payload(agent, 'appearance_proposal',
                                f'{NO_TOOLS}\n{_COMPARISON_GUIDE}\nMatch photographed materials and lighting without '
                                'changing geometry. Provide linear base RGB, roughness and metallic for each object ID, '
@@ -232,7 +246,8 @@ def reconstruct(inputs, out, *, isaac_python, gpu, geometry, appearance, referen
                                'use highlights and emissive fixtures in the photos to infer lighting direction.\n'
                                f'Image order: {context}\nCameras (OpenCV c2w): {json.dumps(views)}\n'
                                f'Objects: {json.dumps(layout)}\nCurrent lights: {json.dumps(base_scene["lights"])}',
-                               _APPEARANCE, images=images, validate=validate)
+                               _APPEARANCE, images=images, validate=validate,
+                               before_dispatch=before_dispatch if check_render_budget is not None else None)
             materials = {row['id']: row for row in look['materials']}
             scene = dict(objects=[obj | materials[obj['id']] for obj in base_scene['objects']], lights=look['lights'])
             current = evaluate(scene, 'appearance')

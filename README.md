@@ -6,20 +6,30 @@ OpenUSD stage and renders it with RTX from the source cameras. The agent reviews
 the photos beside the renders and selects an editable **`scene.usda`**. An
 optional appearance pass can improve the materials and lights.
 
-This private migration builds on [AHA-3D 1.0](https://github.com/KevinXu02/aha-3d)
-at [`90ce269`](https://github.com/jasperjonkhans/aha-3d_isaac-migration/commit/90ce2696e90eb328f1f4a5e2c945d3236a8eaa3f).
-The native CLI uses Isaac Sim directly. The historical Blender tools operate
-outside this workflow.
+**No local RTX machine?** [Set up Modal rendering](docs/SETUP.md#render-on-modal)
+for a synthetic smoke or a prepared reconstruction. Preview offline; get the
+owner's approval before any paid run.
 
-**Validation status.** All 158 CPU tests passed on Python 3.11–3.14. A separate
-[offline Kit check](docs/SETUP.md#cpu-tests) verified live USD editing with
-synthetic captures. RTX rendering, Pi3X neural inference and reconstruction
-of a real room with a hosted model remain unverified.
+**Validation status.** The host CPU suite runs offline. One authorized
+[synthetic Modal RTX smoke](docs/SETUP.md#modal-verification) passed on Isaac Sim
+6.2 at commit `9d0026d`. Later Modal changes were tested offline only. Real-room
+reconstruction on Modal, hosted-model reconstruction and Pi3X inference remain
+unverified.
+
+## Remote-agent handoff
+
+Keep this repository private. The original brief was to migrate [AHA-3D 1.0](https://github.com/KevinXu02/aha-3d)
+at [`90ce269`](https://github.com/jasperjonkhans/aha-3d_isaac-migration/commit/90ce2696e90eb328f1f4a5e2c945d3236a8eaa3f):
+keep Pi3X prep and calibrated-frame input, revise the room directly in native
+Isaac Sim, and select an editable USD using calibrated RTX evidence. No Blender
+intermediary or post-export converter. Use current `main` as the base. The
+orchestrator assigns interfaces and coordinates review; subagents document,
+test and merge their own PRs after review.
 
 ## First reconstruction
 
-Use a Linux machine with Python 3.11+, a licensed Isaac Sim 6.2 installation,
-a supported NVIDIA RTX GPU and an authenticated `codex` CLI. See
+For local rendering, use a Linux machine with Python 3.11+, a licensed Isaac
+Sim 6.2 installation, a supported NVIDIA RTX GPU and an authenticated `codex` CLI. See
 [setup and verification](docs/SETUP.md) for separate host, Kit and optional
 Pi3X environments. **A live run uses GPU time and sends selected photos, camera
 data and comparison images to the configured model.** Requests may include

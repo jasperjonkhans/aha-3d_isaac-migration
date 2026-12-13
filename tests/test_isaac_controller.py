@@ -73,7 +73,8 @@ def fake_transport(monkeypatch, decisions):
     calls, closed = [], []
     real_close = controller._DecisionThread.close
 
-    def turn(thread, directory, record, text, attached):
+    def turn(thread, directory, record, text, attached, *, before_dispatch=None):
+        assert before_dispatch is None
         record['attempts'].append({})
         name = record['name']
         calls.append(dict(name=name, prompt=text, images=list(map(Path, attached)), thread=thread))

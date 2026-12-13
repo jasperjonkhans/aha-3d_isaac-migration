@@ -18,8 +18,9 @@ and evidence. A review selects the scene to keep.
 
 ## Preview before spending GPU time
 
-Once you have a [runtime profile and run file](SETUP.md#configure-the-machine),
-check the inputs and preview the geometry plan.
+For local rendering, [configure the machine and run file](SETUP.md#configure-the-machine),
+then check the inputs and preview the geometry plan. Without local Isaac Sim
+or an RTX GPU, use the [Modal setup and offline preview](SETUP.md#render-on-modal).
 
 ```bash
 aha3d check-config --config runs/my_room/run.json
