@@ -3,17 +3,13 @@ import builtins
 import json
 import os
 import sys
-from contextlib import contextmanager
-from io import BytesIO
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 from PIL import Image
 
 from aha3d import cli
-from aha3d.isaac import controller, modal_runner, smoke
+from aha3d.isaac import controller, modal_runner
 
 
 def _main(root, *args):
@@ -151,76 +147,19 @@ def test_modal_live_preflight_happens_before_writes_and_model(project, monkeypat
     assert not (root / 'output').exists()
 
 
-@pytest.fixture
-def fake_cloud(monkeypatch):
-    """Keep the real ModalRenderer and replace only its SDK transport."""
-    jobs, files, lifecycle = [], {}, []
-
-    @contextmanager
-    def app_run():
-        lifecycle.append('app entered')
-        try:
-            yield 'test app'
-        finally:
-            lifecycle.append('app exited')
-
-    def box_exec(*args):
-        if args[0] != 'mv':
-            return SimpleNamespace(poll=lambda: None)
-        _, pending, _ = args
-        job = json.loads(files.pop(pending))
-        jobs.append(job)
-        request = smoke.smoke_request() if job is None else job
-        directory = Path(f'/tmp/aha3d-results/{len(jobs)}')
-        scene = str(directory / 'scene.usda')
-        files[scene] = b'#usda 1.0\n'
-        receipt = dict(revision=request['revision'], scene=scene, renders=[])
-        for view in request['views']:
-            path = str(directory / f"view_{view['slot']}.png")
-            with BytesIO() as data:
-                Image.new('RGB', (view['width'], view['height']), (len(jobs) * 5, 40, 100)).save(data, format='PNG')
-                files[path] = data.getvalue()
-            receipt['renders'].append(dict(slot=view['slot'], path=path))
-        if job is None:
-            edited = str(directory / 'scene_edited.usda')
-            files[edited] = files[scene]
-            receipt.update(status='ok', edited_scene=edited, reprojection_errors_px={
-                str(view['slot']): {'red': 0.1, 'blue': 0.3} for view in request['views']
-            })
-        files[str(directory / 'kit_receipt.json')] = json.dumps(receipt).encode()
-        return SimpleNamespace(wait=lambda: 0)
-
-    box = SimpleNamespace(
-        exec=box_exec, terminate=Mock(side_effect=lambda **_: lifecycle.append('sandbox terminated')),
-        filesystem=SimpleNamespace(copy_from_local=Mock(), read_bytes=files.__getitem__,
-                                   write_text=lambda value, path: files.__setitem__(path, value)),
-    )
-    create = Mock(return_value=box)
-    sdk = SimpleNamespace(
-        __version__='1.7.0', Sandbox=SimpleNamespace(create=create),
-        App=lambda _: SimpleNamespace(run=app_run), Image=SimpleNamespace(from_registry=lambda *a, **k: 'test image'),
-        exception=SimpleNamespace(SandboxTimeoutError=type('SandboxTimeoutError', (Exception,), {}),
-                                  SandboxFilesystemNotFoundError=KeyError),
-    )
-    monkeypatch.setitem(sys.modules, 'modal', sdk)
-    monkeypatch.setenv('ACCEPT_EULA', 'Y')
-    return SimpleNamespace(jobs=jobs, lifecycle=lifecycle, create=create, terminate=box.terminate)
-
-
-def test_modal_live_smoke_prints_local_artifacts_and_cleans_up(tmp_path, fake_cloud, monkeypatch, capsys):
+def test_modal_live_smoke_prints_local_artifacts_and_cleans_up(tmp_path, fake_modal, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(controller, '_thread', _unexpected)
     assert _main(tmp_path, 'modal-smoke', '--out', 'smoke', '--live', '--minutes', 1) == 0
     result = json.loads(capsys.readouterr().out)
-    assert result['status'] == 'ok' and fake_cloud.jobs == [None]
+    assert result['status'] == 'ok' and fake_modal.jobs == [None]
     for artifact in [result['scene'], result['edited_scene'], *(view['path'] for view in result['renders'])]:
         path = Path(artifact)
         assert path.parent == tmp_path / 'smoke' and path.is_file()
-    assert result['reprojection_errors_px']['7'] == {'red': 0.1, 'blue': 0.3}
-    fake_cloud.create.assert_called_once()
-    assert fake_cloud.create.call_args.kwargs['timeout'] == 60
-    fake_cloud.terminate.assert_called_once_with(wait=True)
-    assert fake_cloud.lifecycle == ['app entered', 'sandbox terminated', 'app exited']
+    assert result['reprojection_errors_px']['7'] == {'red': 0.1, 'blue': 0.25}
+    fake_modal.sdk.Sandbox.create.assert_called_once()
+    assert fake_modal.sdk.Sandbox.create.call_args.kwargs['timeout'] == 60
+    assert fake_modal.events == ['app entered', 'sandbox terminated', 'app exited']
 
 
 @pytest.mark.parametrize('link', [False, True])
@@ -240,16 +179,17 @@ def test_modal_smoke_never_reuses_output(tmp_path, offline_only, capsys, link):
         assert (out / 'preserve').exists()
 
 
-def test_modal_smoke_handles_sdk_failure_without_raw_details(tmp_path, fake_cloud, capsys):
-    fake_cloud.create.side_effect = RuntimeError('internal SDK detail')
+def test_modal_smoke_handles_sdk_failure_without_raw_details(tmp_path, fake_modal, capsys):
+    fake_modal.sdk.Sandbox.create.side_effect = RuntimeError('internal SDK detail')
     assert _main(tmp_path, 'modal-smoke', '--out', tmp_path / 'smoke', '--live') == 1
     error = capsys.readouterr().err
     assert 'check Modal authentication' in error and 'internal SDK detail' not in error
-    assert fake_cloud.lifecycle == ['app entered', 'app exited']
+    fake_modal.sdk.Sandbox.create.assert_called_once()
+    assert fake_modal.events == ['app entered', 'app exited']
     assert not list((tmp_path / 'smoke').iterdir())
 
 
-def test_modal_live_run_uses_renderer_evaluate_in_real_controller(project, fake_cloud, monkeypatch, capsys):
+def test_modal_live_run_uses_renderer_evaluate_in_real_controller(project, fake_modal, monkeypatch, capsys):
     root, run = project
     photo = (root / 'source.png').read_bytes()
     scene = {'objects': [{'id': 'chair', 'shape': 'box', 'center': [0, 0, 4], 'size': [1, 1, 1]}],
@@ -268,10 +208,10 @@ def test_modal_live_run_uses_renderer_evaluate_in_real_controller(project, fake_
         turns.append(name)
         assert thread.state['transport'] == 'app-server'
         if name == 'geometry_proposal':
-            fake_cloud.create.assert_not_called()
+            fake_modal.sdk.Sandbox.create.assert_not_called()
             assert [Path(path).name for path in attached] == ['photo_0.png']
         else:
-            fake_cloud.create.assert_called_once()
+            fake_modal.sdk.Sandbox.create.assert_called_once()
             assert all(Path(path).name == 'comparison_0.png' and Path(path).is_file() for path in attached)
         return json.dumps(dict(decision_kind=name, payload_json=json.dumps(decisions[name])))
 
@@ -284,12 +224,12 @@ def test_modal_live_run_uses_renderer_evaluate_in_real_controller(project, fake_
     assert Path(result['scene']) == root / 'output/isaac/r002/scene.usda'
     assert result['evidence'][0]['source_frame'] == 12
     assert result['evidence'][0]['rgb_mae'] == round(10 / 765, 6)
-    assert [job['revision'] for job in fake_cloud.jobs] == ['r001', 'r002']
-    assert [job['scene'] for job in fake_cloud.jobs] == [scene, revised]
-    for job in fake_cloud.jobs:
+    assert [job['revision'] for job in fake_modal.jobs] == ['r001', 'r002']
+    assert [job['scene'] for job in fake_modal.jobs] == [scene, revised]
+    for job in fake_modal.jobs:
         assert set(job) == {'revision', 'scene', 'views'}
         assert set(job['views'][0]) == {'slot', 'width', 'height', 'K', 'c2w'}
-    fake_cloud.create.assert_called_once()
-    assert fake_cloud.create.call_args.kwargs['timeout'] == 180
-    assert fake_cloud.lifecycle == ['app entered', 'sandbox terminated', 'app exited']
+    fake_modal.sdk.Sandbox.create.assert_called_once()
+    assert fake_modal.sdk.Sandbox.create.call_args.kwargs['timeout'] == 180
+    assert fake_modal.events == ['app entered', 'sandbox terminated', 'app exited']
     assert (root / 'source.png').read_bytes() == photo
