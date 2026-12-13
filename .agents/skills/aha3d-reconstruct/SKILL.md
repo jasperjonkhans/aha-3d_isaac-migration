@@ -9,18 +9,21 @@ Use the [setup guide](../../../docs/SETUP.md) and [configuration reference](../.
 Work from the checkout root. Keep the repository, inputs, profiles, model
 transcripts and outputs private. Preserve all originals and prior runs.
 
-## 1. Check the machine
+## 1. Choose a renderer
 
 - Check host Python 3.11+ and `aha3d --help`. Install `python -m pip install -e .`
   in a host virtual environment if needed. Keep host packages and test-only
   `usd-core` out of Isaac's Python.
-- Inspect `configs/runtime.local.json`, `ISAAC_PYTHON` and `nvidia-smi`. A live
-  run needs Isaac Sim 6.2 on Linux with a supported NVIDIA RTX GPU. Check
-  `codex login status` and the user's available vision-capable models for live
-  decisions. Never request credentials in chat.
-- Reuse an existing profile. For a new one, set the verified Isaac executable,
-  GPU index and scene name. Use `aha3d init` without `--force`. An example
-  for GPU 0 follows.
+- Check `codex login status` and the user's available vision-capable models
+  for live reconstruction. Never request credentials in chat.
+- For [Modal](../../../docs/SETUP.md#render-on-modal), skip the local renderer
+  profile and use prepared inputs. Preview offline. Let the owner handle
+  authentication and license acceptance, and get explicit approval before
+  any paid run.
+- For local rendering, inspect `configs/runtime.local.json`, `ISAAC_PYTHON`
+  and `nvidia-smi`. Use Isaac Sim 6.2 on Linux and a supported NVIDIA RTX GPU.
+  Reuse the local profile or create one with `aha3d init` without `--force`.
+  The following example uses GPU 0.
 
 ```bash
 aha3d init --non-interactive --isaac-python "${ISAAC_PYTHON:?Set ISAAC_PYTHON}" --gpu 0 \
@@ -43,8 +46,9 @@ aha3d check-config --runtime configs/runtime.local.json
   matching `input.reference` samples.
 
 Update the scaffold or copy `configs/run.example.json` into a new room
-directory. Set `name`, `out`, `runtime` and `input`. Keep output outside input
-trees. Choose fresh paths for new runs, including retries.
+directory. Set `name`, `out` and `input`; set `runtime` only if you need to
+select a local profile. Keep output outside input trees. Choose fresh paths
+for new runs, including retries.
 
 ## 3. Validate, preview and execute
 
@@ -59,16 +63,21 @@ aha3d check-config --config runs/my_room/run.json
 aha3d run --config runs/my_room/run.json --dry-run
 ```
 
-Report unresolved issues and respect the user's scope. A live run uses GPU
-time and sends selected photos, calibration, optional measurements and render
-comparisons to the configured model. For authorized reconstruction, execute
-the previewed command without `--dry-run`. A successful preview alone does
-not verify GPU availability, live models or reconstruction quality.
+For Modal, add `--modal` to both commands and omit `--runtime` and `--gpus`.
+Report the proposed `--minutes` limit and model scope. Only after owner
+approval and license acceptance, replace `--dry-run` with `--live` and pass
+`ACCEPT_EULA=Y` in the environment. Without `--live`, Modal only previews.
+For an authorized local run, omit `--dry-run` without adding `--live`.
+
+Report unresolved issues and respect the user's scope. Live reconstruction
+uses GPU time and sends selected photos, calibration, optional measurements
+and render comparisons to the configured model. A successful preview alone
+does not verify GPU availability, live models or reconstruction quality.
 
 ## 4. Report the result
 
 Check exit status and `<out>/isaac/result.json`. For `status=ok`, report the
 selected `revision` and `scene`, inspect its `evidence` across views and flag
 visible errors or uncertain dimensions. For failures, inspect the decision
-records and revision's `kit.log`, preserve the run and state what remains.
+records and `kit.log` if available, preserve the run and state what remains.
 See [outputs and troubleshooting](../../../docs/PIPELINE.md).

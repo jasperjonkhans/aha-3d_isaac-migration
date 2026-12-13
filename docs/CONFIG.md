@@ -26,7 +26,7 @@ configuration files. Keep runtime profiles private.
 
 ### Runtime profile
 
-`configs/runtime.local.json` is the default. With no explicit profile,
+For local rendering, `configs/runtime.local.json` is the default. With no explicit profile,
 `configs/runtime.json` is used if only that file exists. `--runtime` overrides
 the run file's `runtime` setting. A profile name such as `lab` searches
 `configs/lab.local.json`, `configs/lab.json` and `configs/runtime.lab.json` in order.
@@ -170,13 +170,22 @@ for a single invocation. Add `--dry-run` to inspect the effective settings.
 | `--object-coverage main` or `--object-coverage all` | Change geometry scope. |
 | `--rounds N` | Set the upper limit on geometry refinements. Zero still runs an initial proposal, render and review. |
 | `--model ID` | Override both model IDs. Use JSON for separate IDs. |
-| `--gpus N` | Use one GPU index. CPU rendering and device lists are unsupported. |
-| `--runtime PATH` and `--out DIR` | Change profile or run directory. |
+| `--gpus N` | Use one local GPU index. CPU rendering and device lists are unsupported. |
+| `--runtime PATH` | Change the local profile. |
+| `--out DIR` | Change the run directory. |
 | `--coverage-mode agent` and `--appearance-mode full` | Explicitly select the supported modes. |
+| `--modal` | Render on Modal instead of local Kit. Ignores the run file's `runtime` field; cannot be combined with `--runtime` or `--gpus`. |
+| `--live` | Enable paid Modal execution; mutually exclusive with `--dry-run`. Without `--live`, Modal only previews. |
+| `--minutes N` | Total Modal sandbox lifetime, 1–10 minutes (default 10), shared by all revisions. |
 
 No appearance-only, separate shell, parallel worker or browser export stage
 is available in the Isaac CLI. The refinement limit bounds rendered revisions.
 Model retries and corrections can add requests.
+
+For reconstruction, `--live` and `--minutes` require `--modal`; local runs
+still execute when `--dry-run` is omitted. Use `check-config --modal --config
+<run.json>` to check inputs without a local runtime profile (`--runtime` is
+not accepted in this mode). See [Modal setup and approval](SETUP.md#render-on-modal).
 
 ## Input preparation options
 

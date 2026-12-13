@@ -6,7 +6,7 @@ the host CLI, Isaac Sim and any Pi3X environment separate.
 | Environment | What to install | Used for |
 | --- | --- | --- |
 | Host | Python 3.11+ and this package | CLI, image decoding, model decisions, comparisons |
-| Isaac Sim | NVIDIA Isaac Sim 6.2 with Kit, RTX, Replicator and its own OpenUSD bindings | Authoring and rendering a scene revision |
+| Isaac Sim | NVIDIA Isaac Sim 6.2 with Kit, RTX, Replicator and its own OpenUSD bindings (or [use Modal](#render-on-modal)) | Authoring and rendering a scene revision |
 | Pi3X (optional) | Upstream Pi3, CUDA PyTorch, dependencies and local checkpoint | Preparing a raw video or one photograph |
 | Host tests (optional) | `pytest` and `usd-core` in the host or a dedicated test environment | CPU checks with real OpenUSD files |
 
@@ -27,7 +27,7 @@ your account in [the run file](CONFIG.md#reconstruction-settings).
 
 ## Configure the machine
 
-Follow NVIDIA's [Isaac Sim 6.2 workstation instructions](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/install_workstation.html)
+For local rendering, follow NVIDIA's [Isaac Sim 6.2 workstation instructions](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/install_workstation.html)
 and [GPU and driver requirements](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/requirements.html).
 The renderer needs RT cores. A CUDA device such as an A100 or H100 cannot run
 this RTX path. Check the license terms and verify the installation independently.
@@ -92,7 +92,7 @@ uncertainty about depth and hidden geometry.
 
 ## Validate and reconstruct
 
-The scaffold expects `data/my_room/pi3x`. For [calibrated frames](CONFIG.md#calibrated-frames),
+The local scaffold expects `data/my_room/pi3x`. For [calibrated frames](CONFIG.md#calibrated-frames),
 replace the entire `input` object first.
 
 ```bash
@@ -118,9 +118,130 @@ aha3d run --config runs/my_room/run.json
 Follow [the selected scene and its evidence](PIPELINE.md#read-the-result).
 Choose a fresh `--out` for any retry.
 
+## Render on Modal
+
+Use the same host CLI, without local Isaac Sim, `ISAAC_PYTHON` or an RTX GPU.
+Modal runs Isaac Sim 6.2 on one L40S (sandbox GPU index `0`). It renders only:
+Pi3X prep, frame extraction, Codex decisions, comparisons and revision
+selection run on the host. For reconstruction, bring a prepared bundle and its
+original media, or calibrated frames and cameras; `--modal` does not run Pi3X.
+
+### Preview offline
+
+From the checkout root, activate the [host environment](#install-the-host-cli).
+For the real-input example, copy `configs/run.example.json` to
+`runs/my_room/run.json`. Set `name`, `input` (see [input formats](CONFIG.md#input-formats)),
+model IDs and `out` (for example `runs/my_room_modal`). Use a fresh output
+path outside your inputs. The run file's `runtime` field is ignored with
+`--modal`; omit `--runtime` and `--gpus` when using this backend.
+
+```bash
+aha3d modal-smoke --out runs/modal_smoke --minutes 10 --dry-run
+aha3d check-config --modal --config runs/my_room/run.json
+aha3d run --modal --config runs/my_room/run.json \
+  --stage geometry --object-coverage main --rounds 0 --minutes 10 --dry-run
+```
+
+`check-config --modal` checks the scene file and local inputs without checking
+local Kit or a GPU. Both execution commands default to preview without `--live`;
+`--dry-run` makes that explicit and cannot be combined with `--live`.
+These commands need no Modal SDK or authentication, and make no cloud or
+model calls. Preview prints a plan without creating outputs; it does not
+check whether inputs exist or verify cloud capacity, Kit startup or model access.
+
+### Run only with owner approval
+
+Get the owner's approval for **each** paid run, including smoke and retries.
+Install the optional Modal SDK in the **host** environment and authenticate
+locally to the approved account. Review and accept the [NVIDIA Isaac Sim license
+terms](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/isaac-sim) before
+setting `ACCEPT_EULA=Y`. For reconstruction only, authenticate the host Codex
+CLI too (`codex login status`, then `codex login` if needed).
+
+```bash
+python -m pip install -e '.[modal]'
+modal setup
+```
+
+**Synthetic smoke:** This tests RTX rendering, calibrated markers and USD
+editing without room data or model calls. Expect Modal charges only, which
+can include image preparation, GPU, CPU and memory. Use a new directory that
+does not yet exist.
+
+```bash
+ACCEPT_EULA=Y aha3d modal-smoke --out runs/modal_smoke --minutes 10 --live
+```
+
+The JSON result reports marker errors and paths to the downloaded `scene.usda`,
+`scene_edited.usda`, `view_7.png` and `view_2.png`.
+
+**Prepared reconstruction:** The following live version of the preview renders
+one geometry proposal and reviews it. It can incur both Modal and model
+charges. Check that the input and data sharing have been approved.
+
+```bash
+ACCEPT_EULA=Y aha3d run --modal --config runs/my_room/run.json \
+  --stage geometry --object-coverage main --rounds 0 --minutes 10 --live
+```
+
+Open the selected `scene` in `<out>/isaac/result.json` and inspect its `evidence`.
+Per-revision directories contain downloaded USD and RGB PNGs plus comparisons
+built on the host. See [how to read the result](PIPELINE.md#read-the-result).
+
+**Privacy:** Modal receives only the allowlisted Isaac worker source and the
+synthetic request or validated scene and camera records. No room photos, raw
+media, Pi3X bundle, host paths, model transcripts or credentials are uploaded
+to the sandbox. Scene and camera records can still reveal details of the room.
+Separately, the configured model receives selected photos, calibration, optional
+measurements and render comparisons; model requests may include absolute image
+paths. Use non-sensitive path names and keep the checkout, inputs, logs and
+outputs private. Keep credentials out of the checkout, uploads and chat.
+
+**Time and failure:** `--minutes` takes a whole number from 1 to 10 (default 10).
+It caps the lifetime of **one sandbox for the entire invocation**, not per
+revision. The sandbox starts at the first render and reuses one Kit process;
+Kit cold start, transfers and idle time waiting for the host's model calls all
+use that same lifetime. Image preparation and model work can add wall time and
+charges outside it; this is **not a dollar cap**. Leave room for cold starts.
+On failure or timeout there is no automatic replacement or local fallback.
+Keep partial outputs, inspect `kit.log` if available, and check the Modal
+dashboard if interrupted or cleanup is uncertain. Any approved retry needs a
+fresh output directory.
+
+### Modal verification
+
+Exactly one authorized synthetic live smoke ran on an L40S with Isaac Sim 6.2.
+The sandbox cap was 600 seconds; the 456-second end-to-end wall time is not
+a billing measurement. Both PNGs decoded (320 × 224 and 192 × 144). The maximum
+of four measured marker reprojection errors rounded up to 0.185 px. Both native
+USD stages reopened and the edited red object's transform was verified.
+No real-room Modal reconstruction, live model run or Pi3X inference was tested.
+
+### Standalone Git-only smoke (#8)
+
+Prefer `aha3d modal-smoke` for downloaded artifacts. The separate
+`tools/isaac/modal_smoke.py` tool is not an extra step or a fallback to run
+alongside it. Its offline manifest needs no Modal SDK:
+
+```bash
+python tools/isaac/modal_smoke.py
+```
+
+The launcher packages only the six listed files from Git `HEAD`, including
+`src/aha3d/isaac/smoke.py`, not worktree changes. If the owner selects this tool
+instead for a paid run, use the same host SDK (`modal==1.7.0`) and authentication,
+review the manifest and accept the license before adding
+`--launch-once --eula-already-accepted`. It uses one L40S sandbox with a
+540-second limit and reports marker errors, not downloaded PNGs or USDs. Its
+checkout-local `.runtime/isaac-modal-smoke.jsonl` receipt blocks another
+submission; it never retries automatically. If interrupted, check the Modal
+dashboard.
+
 ## CPU tests
 
-Use the host environment from the repository root.
+The latest suite passed 220 CPU tests on Python 3.12. The earlier 158-test
+suite passed on Python 3.11–3.14. Use the host environment from the repository
+root.
 
 ```bash
 python -m pip install pytest usd-core
@@ -150,23 +271,4 @@ PYTHONPATH="$PWD/src" "$ISAAC_PYTHON" tests/isaac_kit_smoke.py "$(mktemp -d)"
 Look for `Kit smoke passed` and the output path. The smoke checks two
 off-center views with unequal focal lengths, projected marker positions,
 saved filmback and edit/export/reopen. This validates the renderer separately
-from any live reconstruction.
-
-For the private migration's Modal check, confirm the license and budget before
-launch. Limit it to one synthetic test and ten GPU minutes. Keep real room
-data and credentials out of uploads.
-
-Preview the optional launcher's manifest from the checkout root. This offline
-dry run needs no Modal SDK and performs no RTX rendering.
-
-```bash
-python tools/isaac/modal_smoke.py
-```
-
-For the paid RTX test, review the six source files listed from Git `HEAD`,
-install `modal==1.7.0` on the host and authenticate locally. After accepting
-NVIDIA's license and approving the cost, add `--launch-once --eula-already-accepted`
-to the command. The launcher sends only those committed files to one L40S
-sandbox with a 540-second lifetime limit. It never retries automatically.
-The checkout-local receipt at `.runtime/isaac-modal-smoke.jsonl` blocks a
-second submission. If interrupted, check the Modal dashboard for the run status.
+from any live reconstruction. For the hosted equivalent, see [Modal](#render-on-modal).

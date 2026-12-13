@@ -12,9 +12,9 @@ to do the following.
 
 ## What to check in the plan
 
-- **Machine.** The host runs `aha3d` and Codex. The configured Isaac Sim 6.2
-  executable launches Kit on one NVIDIA GPU. Raw media needs a separate Pi3X
-  environment. [Setup](SETUP.md) covers each prerequisite.
+- **Renderer.** The host runs `aha3d` and Codex. Render with local Isaac Sim
+  6.2 on an RTX GPU, or use [Modal](SETUP.md#render-on-modal) without local Kit
+  or a local runtime profile. Raw media still needs separate Pi3X preparation.
 - **Input.** Use either a prepared Pi3X bundle with accessible source media or
   a frames manifest paired with cameras. For raw video or a single photo,
   `aha3d prep --dry-run` can preview preparation before a real bundle exists.
@@ -26,6 +26,8 @@ to do the following.
   Choose a non-sensitive output path because model requests may include
   absolute image paths. Keep credentials, inputs, logs and outputs private.
 
-When requesting a live run, specify the authorized stages and any cost
-limits. Ask for the selected USD path, evidence and any validation gaps.
-See [how to read the result](PIPELINE.md#read-the-result).
+For Modal, preview and report the plan first. Each paid run, even a synthetic
+smoke or retry, needs explicit owner approval before adding `--live`. The
+shared sandbox lifetime limit is not a spending limit. For any live run,
+specify the authorized stages and costs. Ask for the selected USD path,
+evidence and validation gaps. See [how to read the result](PIPELINE.md#read-the-result).

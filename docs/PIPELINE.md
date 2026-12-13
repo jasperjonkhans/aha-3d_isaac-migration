@@ -35,8 +35,9 @@ selected revision from a model review after rendering.
    the reviewer can keep the earlier geometry revision.
 
 With one refinement and appearance enabled, the controller renders at most
-three revisions. Each revision starts Kit again. Model calls include both
-proposals and reviews, with possible additional correction attempts.
+three revisions. Local rendering starts Kit for each revision; [Modal](SETUP.md#render-on-modal)
+reuses one Kit process within a shared sandbox lifetime. Model calls include
+both proposals and reviews, with possible additional correction attempts.
 
 ## Read the result
 
@@ -52,7 +53,7 @@ selected USD. The greatest revision number may belong to a rejected proposal.
 | `r001/proposal.json` and `r001/scene.usda` | First complete proposal and its editable stage |
 | `r001/view_<slot>.png` and `r001/comparison_<slot>.png` | RTX output and labeled three-panel comparison |
 | `r001/evidence.json` | Per-view paths and RGB errors |
-| `r001/kit_request.json`, `r001/kit_receipt.json` and `r001/kit.log` | Worker inputs, output inventory and diagnostics |
+| `r001/kit_request.json`, `r001/kit_receipt.json` and `r001/kit.log` | Local worker inputs, output inventory and diagnostics. Modal downloads the scene and renders; on failure it may also save `kit.log`. |
 
 Inspect alignment across views, scale, support and openings. Pi3X estimates
 absolute scale and floor level. Verify dimensions independently for any use
@@ -66,5 +67,6 @@ Check collisions, dynamics and other simulation properties separately.
 | Unresolved `ISAAC_PYTHON` or missing executable | Check the profile and environment in the shell that launches `aha3d`. Run `aha3d check-config --runtime configs/runtime.local.json`. |
 | Source mismatch, invalid raster or camera order | Check the original media, image sizes, `source_frame` IDs and [camera conventions](CONFIG.md#calibrated-frames). Keep each bundle with its own inputs. |
 | Model unavailable or rejected decision | Check `codex login status`, the selected model ID and the stage's decision records. |
-| Kit timeout, missing image or invalid receipt | Read the revision's `kit.log`. Check GPU index and driver compatibility, then isolate the renderer with the [synthetic smoke](SETUP.md#synthetic-kit-smoke). |
+| Local Kit timeout, missing image or invalid receipt | Read the revision's `kit.log`. Check GPU index and driver compatibility. Use the [local synthetic smoke](SETUP.md#synthetic-kit-smoke) to isolate the renderer. |
+| Modal render fails or runs out of time | Keep the partial run and inspect `kit.log` if available. Check the [Modal time and approval rules](SETUP.md#render-on-modal) before any retry. |
 | Existing output or partial run | Retain it for diagnostics. Retry with a fresh `--out`. A saved candidate alone does not establish a successful review. |
