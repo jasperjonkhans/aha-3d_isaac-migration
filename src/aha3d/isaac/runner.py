@@ -2,8 +2,14 @@
 
 import json
 import os
+import signal
 import subprocess
+from contextlib import suppress
 from pathlib import Path
+
+
+_KIT_STARTUP_SHUTDOWN_SECONDS = 300
+_KIT_VIEW_TIMEOUT_SECONDS = 180
 
 
 def _paths_for_revision(request, directory):
@@ -47,9 +53,26 @@ def evaluate(request: dict, directory: Path, *, isaac_python: str, gpu: int) -> 
     source = str(Path(__file__).resolve().parents[2])
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (source, env.get("PYTHONPATH"))))
     command = [isaac_python, "-u", "-m", "aha3d.isaac.kit", str(request_path), str(gpu)]
+    timeout = _KIT_STARTUP_SHUTDOWN_SECONDS + _KIT_VIEW_TIMEOUT_SECONDS * len(expected["renders"])
     with log_path.open("xb") as log:
         try:
-            subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+            child = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+            try:
+                returncode = child.wait(timeout=timeout)
+            except BaseException:
+                if child.returncode is None:
+                    # Kill the owned group before reaping its leader, including python.sh's children.
+                    with suppress(ProcessLookupError):
+                        os.killpg(child.pid, signal.SIGKILL)
+                    # A task blocked in the kernel may not exit immediately even after SIGKILL.
+                    with suppress(subprocess.TimeoutExpired):
+                        child.wait(timeout=5)
+                raise
+            if returncode:
+                raise subprocess.CalledProcessError(returncode, command)
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"Isaac Sim timed out for {request['revision']} after {timeout:g}s. See {log_path}") from exc
         except (OSError, subprocess.CalledProcessError) as exc:
             raise RuntimeError(f"Isaac Sim failed for {request['revision']}: {exc}. See {log_path}") from exc
 

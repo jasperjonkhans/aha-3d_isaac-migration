@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from .runner import _output_paths, _paths_for_revision, _require_unused
+from .runner import _KIT_VIEW_TIMEOUT_SECONDS, _output_paths, _paths_for_revision, _require_unused
 
 
 def start_app(gpu: int):
@@ -44,7 +44,7 @@ def _capture_rgb(app, camera_path, size):
         rgb.attach(product)
         try:
             # Kit can report a ready stage before RTX has a valid render product.
-            deadline = time.monotonic() + 180
+            deadline = time.monotonic() + _KIT_VIEW_TIMEOUT_SECONDS
             frames = 0
             while frames < 6:
                 if time.monotonic() > deadline:

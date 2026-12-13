@@ -60,10 +60,10 @@ def _check_renders(app, output):
             error = np.linalg.norm(observed - expected)
             print(f"View {slot} {name}: observed {observed}, expected {expected}, error {error:.2f} px", flush=True)
             assert error < 4, f"View {slot} {name} marker missed its projection by {error:.2f} px"
-    return Path(receipt["scene"])
+    return Path(receipt["scene"]), views
 
 
-def _check_editable(scene_path):
+def _check_editable(scene_path, views):
     from pxr import Gf, Usd, UsdGeom
 
     stage = Usd.Stage.Open(str(scene_path))
@@ -71,14 +71,21 @@ def _check_editable(scene_path):
     assert UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z
     assert UsdGeom.GetStageMetersPerUnit(stage) == 1.0
     assert not any(prim.GetName().startswith("Aha3dRenderCamera_") for prim in stage.Traverse())
-    for slot, width, height, fx, fy in [(7, 320, 224, 210, 295), (2, 192, 144, 180, 130)]:
+    for view in views:
+        slot, width, height = view["slot"], view["width"], view["height"]
+        (fx, _, cx), (_, fy, cy), _ = view["K"]
         camera = UsdGeom.Camera.Get(stage, f"/World/Cameras/view_{slot}")
         assert camera
         lens = camera.GetFocalLengthAttr().Get()
-        assert abs(lens / camera.GetHorizontalApertureAttr().Get() * width - fx) < 0.01
-        assert abs(lens / camera.GetVerticalApertureAttr().Get() * height - fy) < 0.01
-        assert camera.GetHorizontalApertureOffsetAttr().Get() != 0
-        assert camera.GetVerticalApertureOffsetAttr().Get() != 0
+        aperture_x = camera.GetHorizontalApertureAttr().Get()
+        aperture_y = camera.GetVerticalApertureAttr().Get()
+        assert abs(lens / aperture_x * width - fx) < 0.01
+        assert abs(lens / aperture_y * height - fy) < 0.01
+        # Convert the saved filmback's edge coordinates back to OpenCV pixel centers.
+        saved_cx = width / 2 - camera.GetHorizontalApertureOffsetAttr().Get() * width / aperture_x - 0.5
+        saved_cy = height / 2 + camera.GetVerticalApertureOffsetAttr().Get() * height / aperture_y - 0.5
+        assert abs(saved_cx - cx) < 0.01, f"Saved view {slot} cx: {saved_cx} != {cx}"
+        assert abs(saved_cy - cy) < 0.01, f"Saved view {slot} cy: {saved_cy} != {cy}"
 
     path = "/World/Objects/red"
     old_bytes = scene_path.read_bytes()
@@ -102,7 +109,7 @@ def main():
     sys.argv[1:] = []
     app = start_app(0)
     try:
-        _check_editable(_check_renders(app, output))
+        _check_editable(*_check_renders(app, output))
     except BaseException:
         import traceback
 

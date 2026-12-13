@@ -1,6 +1,8 @@
+import fcntl
 import json
-import subprocess
 import sys
+import time
+from types import SimpleNamespace
 
 import numpy as np
 from PIL import Image
@@ -68,9 +70,10 @@ print("fake Kit exit")
 def test_evaluate_rejects_failed_or_incomplete_kit(revision, monkeypatch, failure, message):
     request, directory = revision
 
-    def run(command, **kwargs):
+    def popen(command, **kwargs):
+        process = SimpleNamespace(wait=lambda *, timeout: 4 if failure == "exit" else 0)
         if failure == "no_receipt":
-            return
+            return process
         scene = directory / "scene.usda"
         scene.write_text("fake scene")
         for slot in (7, 2):
@@ -81,12 +84,47 @@ def test_evaluate_rejects_failed_or_incomplete_kit(revision, monkeypatch, failur
             "scene": str(scene),
             "renders": [{"slot": slot, "path": str(directory / f"view_{slot}.png")} for slot in (7, 2)],
         }))
-        if failure == "exit":
-            raise subprocess.CalledProcessError(4, command)
+        return process
 
-    monkeypatch.setattr(runner.subprocess, "run", run)
+    monkeypatch.setattr(runner.subprocess, "Popen", popen)
     with pytest.raises(RuntimeError, match=message):
         runner.evaluate(request, directory, isaac_python="unused", gpu=0)
+
+
+def test_evaluate_times_out_and_kills_kit_process_group(revision, tmp_path, monkeypatch):
+    request, directory = revision
+    monkeypatch.setattr(runner, "_KIT_STARTUP_SHUTDOWN_SECONDS", 1)
+    monkeypatch.setattr(runner, "_KIT_VIEW_TIMEOUT_SECONDS", 0)
+    executable = tmp_path / "blocked python.sh"
+    executable.write_text(f"#!{sys.executable}\n" + '''
+import fcntl, subprocess, sys
+from pathlib import Path
+lock_path = Path(sys.argv[4]).with_name("worker.lock")
+with lock_path.open("xb") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"],
+                             pass_fds=(lock.fileno(),))
+    print("Kit descendant started", flush=True)
+    child.wait()
+''')
+    executable.chmod(0o700)
+    log = directory / "kit.log"
+    with pytest.raises(TimeoutError, match=r"timed out for r007 after 1s") as error:
+        runner.evaluate(request, directory, isaac_python=str(executable), gpu=0)
+    assert str(log) in str(error.value)
+    assert "Kit descendant started" in log.read_text()
+
+    # The descendant inherits the held lock; killing only the launcher leaves it held.
+    deadline = time.monotonic() + 2
+    with (directory / "worker.lock").open("rb") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    pytest.fail("Kit descendant kept running after the revision timed out")
+                time.sleep(0.01)
 
 
 def test_evaluate_never_overwrites_a_prior_artifact(revision):
