@@ -181,14 +181,19 @@ def _check_rtx_transform(Gf, record, extent, label):
             raise ValueError(f"{label} transform bounds exceed RTX float range")
 
 
-def author(stage: Usd.Stage, scene: dict, views: list[dict]) -> dict[int, str]:
-    """Populate an empty live stage; the caller owns saving it and setting render rasters."""
-    from pxr import Gf, Sdf, UsdGeom, UsdLux, UsdShade
-
+def _parse_records(scene, views):
     scene = _record(scene, "scene", ("objects", "lights"))
     objects = _unique(scene["objects"], "scene.objects", _object, "id", nonempty=True)
     lights = _unique(scene["lights"], "scene.lights", _light, "id", nonempty=True)
     cameras = _unique(views, "views", validate_view, 0)
+    return objects, lights, cameras
+
+
+def author(stage: Usd.Stage, scene: dict, views: list[dict]) -> dict[int, str]:
+    """Populate an empty live stage; the caller owns saving it and setting render rasters."""
+    from pxr import Gf, Sdf, UsdGeom, UsdLux, UsdShade
+
+    objects, lights, cameras = _parse_records(scene, views)
     for name, obj in objects.items():
         if obj["shape"] == "mesh":
             obj["vertices"] = [Gf.Vec3f(*vertex) for vertex in obj["vertices"]]
