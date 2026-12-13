@@ -1,9 +1,13 @@
 ---
 name: aha3d-demo-videos
-description: Design, render and review walkthroughs, highlights, relighting, object interactions with 3D traces and aligned source comparisons from editable AHA-3D Blender rooms.
+description: Historical AHA-3D 1.0 Blender workflow only. Design, render and review walkthroughs, highlights, relighting, object interactions with 3D traces and aligned source comparisons from editable AHA-3D Blender rooms.
 ---
 
 # AHA-3D demo videos
+
+This archive targets the Blender runtime at `90ce269`. The current Isaac CLI
+uses a different profile and produces USD. Use the [Isaac reconstruction
+skill](../aha3d-reconstruct/SKILL.md) for native reconstructions.
 
 Start with the appearance scene, its textures and its calibrated camera. Use the scene's metre-scale world coordinates and the roots' `instance_id` values. Work in a fresh output directory for each clip. The [office specs](../../../tools/demo_videos/specs/) share a room, but camera positions, light names and moving parts must be chosen for the actual reconstruction.
 

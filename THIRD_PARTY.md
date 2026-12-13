@@ -2,7 +2,7 @@
 
 This source bundle excludes third-party checkouts, installed packages,
 model checkpoints and authentication state. Integration
-adapters remain project code; they require the dependencies below separately.
+adapters remain project code and require separate installations.
 Consult each upstream's current terms before acquiring or redistributing it.
 
 Concrete installation steps and verification boundaries are in
@@ -10,8 +10,16 @@ Concrete installation steps and verification boundaries are in
 
 | Component | Source | Role |
 | --- | --- | --- |
-| Blender | [project](https://www.blender.org/) | Asset authoring, assembly and rendering |
+| NVIDIA Isaac Sim 6.2 | [NVIDIA](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/index.html) | Live Kit stage, bundled USD bindings, RTX and Replicator |
+| Codex CLI | [OpenAI](https://developers.openai.com/codex/cli/) | Authenticated model decisions and visual review |
+| OpenUSD | [usd-core](https://pypi.org/project/usd-core/) | CPU test environment only |
 | Pi3/Pi3X | [upstream](https://github.com/yyfz/Pi3) | Image-only reference geometry/cameras |
+
+The following dependencies belong to the historical Blender workflow and its standalone tools.
+
+| Component | Source | Role |
+| --- | --- | --- |
+| Blender | [project](https://www.blender.org/) | Asset authoring, assembly and rendering |
 | SAM 3 | [upstream](https://github.com/facebookresearch/sam3) | Object masks/measurement, room-shell patches, and window-glazing segmentation |
 | OpenCLIP and LPIPS | [OpenCLIP](https://github.com/mlfoundations/open_clip), [LPIPS](https://github.com/richzhang/PerceptualSimilarity) | Appearance scoring and pretrained metric weights |
 | Three.js and cannon-es | [Three.js](https://github.com/mrdoob/three.js), [cannon-es](https://github.com/pmndrs/cannon-es) | Bundled into the generated browser viewer |

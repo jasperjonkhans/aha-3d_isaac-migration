@@ -1,7 +1,9 @@
-site_name: AHA-3D
-site_description: Video-to-Blender indoor scene reconstruction with parallel agent geometry, photo-textured appearance, and interactive browser export.
-repo_name: KevinXu02/aha-3d
-repo_url: https://github.com/KevinXu02/aha-3d
+site_name: AHA-3D for Isaac Sim 6.2
+site_description: Reconstruct an editable OpenUSD room from calibrated observations and review the result with RTX renders.
+repo_name: jasperjonkhans/aha-3d_isaac-migration
+repo_url: https://github.com/jasperjonkhans/aha-3d_isaac-migration
+exclude_docs: |
+  BROWSER_EXPORT.md
 
 strict: true
 
@@ -54,8 +56,8 @@ markdown_extensions:
 
 nav:
   - Home: index.md
-  - Setup & Installation: SETUP.md
-  - Configuration & CLI: CONFIG.md
-  - Pipeline Architecture: PIPELINE.md
-  - Agent-Guided Setup: AGENT_GUIDE.md
-  - Browser Export: BROWSER_EXPORT.md
+  - Setup and verification: SETUP.md
+  - Configuration and CLI: CONFIG.md
+  - Pipeline and outputs: PIPELINE.md
+  - USD scene contract: ISAAC_SCENE.md
+  - Agent-guided setup: AGENT_GUIDE.md
