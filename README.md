@@ -1,5 +1,17 @@
 # AHA-3D
 
+## Isaac Sim migration · remote handoff
+
+**Original brief:** Keep this repository private. Migrate AHA-3D 1.0 (`90ce269`) so agents reconstruct and revise the room **directly in Isaac Sim 6.2**. Preserve Pi3X prep and calibrated frames. Model geometry, materials, lights and cameras on the live stage, compare RTX renders with the photos, and select an editable USD revision. No Blender intermediate or post-export converter.
+
+**Start here:** `git fetch origin && git switch handoff/isaac` (combined checkpoint `4fbb54c`, not a merge target). The orchestrator owns interfaces and review. Use separate worktrees; each subagent documents, tests and merges its own PR after review, one at a time: [#1 USD scene](https://github.com/jasperjonkhans/aha-3d_isaac-migration/pull/1) → [#2 Kit/RTX](https://github.com/jasperjonkhans/aha-3d_isaac-migration/pull/2) → [#4 agent loop](https://github.com/jasperjonkhans/aha-3d_isaac-migration/pull/4) → [#3 CLI](https://github.com/jasperjonkhans/aha-3d_isaac-migration/pull/3). Continue fixes on the PR branches, not the snapshot. See `docs/ISAAC_SCENE.md` there. The upstream Blender instructions below are historical.
+
+**Next:** Reject mixed frame/bundle sources and symlinked extraction into inputs. Correct Pi3X resize with `(c + 0.5) * scale - 0.5`, validate camera skew before model calls, and check the installed CLI's default root. Add a CLI-to-USD integration test and refresh the setup docs.
+
+**Evidence:** 91 CPU tests passed on Python 3.12 (`python -m pip install -e . pytest usd-core`, then `python -m pytest -q tests`). Keep `usd-core` out of Isaac's Python. No live model or GPU test yet. Run `PYTHONPATH=src "$ISAAC_PYTHON" tests/isaac_kit_smoke.py "$(mktemp -d)"` with `ISAAC_PYTHON` pointing to Isaac's `python.sh`. Modal scope: one synthetic test, 10 GPU minutes maximum, no real room data or credentials in uploads. Confirm license and budget before launch.
+
+---
+
 <p>
   <a href="https://kevinxu02.github.io/real2sim-indoor-site/aha3d/"><img alt="Project Page" src="https://img.shields.io/badge/Project-Page-green?style=for-the-badge"></a>
   <a href="https://arxiv.org/abs/2612.15487"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2612.15487-b31b1b?style=for-the-badge&logo=arxiv&logoColor=white"></a>
