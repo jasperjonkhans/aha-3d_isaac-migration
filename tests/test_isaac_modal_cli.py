@@ -4,6 +4,9 @@ import json
 import os
 import signal
 import sys
+import time
+from collections import deque
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +14,7 @@ import pytest
 from PIL import Image
 
 from aha3d import cli
+from aha3d.engine import decision
 from aha3d.isaac import controller, modal_runner
 
 
@@ -166,6 +170,23 @@ def test_modal_live_run_verifies_authentication_before_setup_or_model(project, f
     assert not (root / 'output').exists()
 
 
+@pytest.mark.parametrize('operation', ['from_env', 'hello'])
+def test_modal_live_authentication_has_its_own_host_timeout(project, fake_modal, monkeypatch, capsys, operation):
+    root, run = project
+    monkeypatch.setattr(modal_runner, '_AUTH_WAIT_SECONDS', 0.05)
+    check = fake_modal.sdk.Client.from_env if operation == 'from_env' else fake_modal.client.hello
+    check.side_effect = lambda: time.sleep(3)
+    monkeypatch.setattr(cli, '_load_inputs', _unexpected)
+    started = time.monotonic()
+    assert _main(root, 'run', '--config', run, '--modal', '--live', '--minutes', 1) == 1
+    assert time.monotonic() - started < 2
+    assert 'verify Modal authentication' in capsys.readouterr().err
+    check.assert_called_once_with()
+    assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)
+    assert signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
+    assert not fake_modal.events and not (root / 'output').exists()
+
+
 def test_modal_live_smoke_prints_local_artifacts_and_cleans_up(tmp_path, fake_modal, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(controller, '_thread', _unexpected)
@@ -221,7 +242,7 @@ def test_modal_live_run_uses_renderer_evaluate_in_real_controller(project, fake_
     }
     turns = []
 
-    def offline_turn(thread, directory, record, text, attached):
+    def offline_turn(thread, directory, record, text, attached, *, before_dispatch=None):
         name = record['name']
         record['attempts'].append({})
         turns.append(name)
@@ -260,43 +281,80 @@ def test_modal_live_run_uses_renderer_evaluate_in_real_controller(project, fake_
     assert (root / 'source.png').read_bytes() == photo
 
 
-@pytest.mark.parametrize('geometry_only', [True, False])
-def test_modal_expired_budget_allows_review_but_not_appearance_proposal(
-        project, fake_modal, monkeypatch, capsys, geometry_only):
+@pytest.mark.parametrize('expiry', [
+    'geometry review', 'before proposal', 'startup', 'transport prep', 'retry', 'correction', 'appearance review',
+])
+def test_modal_expiry_vetoes_each_appearance_proposal_dispatch_but_not_review(
+        project, fake_modal, monkeypatch, capsys, expiry):
     root, run = project
     clock = [0]
     monkeypatch.setattr(modal_runner, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(decision, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: clock.__setitem__(0, 60)))
     scene = {'objects': [{'id': 'chair', 'shape': 'box', 'center': [0, 0, 4], 'size': [1, 1, 1]}],
              'lights': [{'id': 'fill', 'type': 'dome', 'intensity': 1000}]}
     decisions = {'geometry_proposal': scene,
-                 'geometry_review_r001': dict(selected_revision='r001', reason='Good alignment', next_scene=None)}
+                 'geometry_review_r001': dict(selected_revision='r001', reason='Good alignment', next_scene=None),
+                 'appearance_proposal': dict(materials=[dict(id='chair', color=[0.1, 0.2, 0.3], roughness=0.8,
+                                                            metallic=0)], lights=scene['lights']),
+                 'appearance_review': dict(selected_revision='r002', reason='Better color')}
     turns = []
-    comparison_evidence = controller.comparison_evidence
 
-    def compare(*args):
-        evidence = comparison_evidence(*args)
-        if geometry_only:
-            clock[0] = 60  # Expiry before final review must not prevent selection.
-        return evidence
+    def offline_session(thread):
+        # Exercise Thread._app_turn and AppServer.turn, but do not launch Codex or make any requests.
+        name = thread.state['calls'][-1]['name']
+        if expiry == 'startup' and name == 'appearance_proposal':
+            clock[0] = 60
+        if (expiry, name) in [('geometry review', 'geometry_review_r001'), ('appearance review', 'appearance_review')]:
+            clock[0] = 60
 
-    def offline_turn(thread, directory, record, text, attached):
-        name = record['name']
-        turns.append(name)
-        if name == 'geometry_review_r001':
-            clock[0] = 60  # Host review can consume the whole remaining Sandbox budget.
-        record['attempts'].append({})
-        return json.dumps(dict(decision_kind=name, payload_json=json.dumps(decisions[name])))
+        replies = deque()
 
-    monkeypatch.setattr(controller, 'comparison_evidence', compare)
-    monkeypatch.setattr(controller._DecisionThread, '_turn', offline_turn)
-    stage = 'geometry' if geometry_only else 'all'
+        def log(direction, message):
+            if expiry == 'transport prep' and name == 'appearance_proposal':
+                clock[0] = 60
+
+        def write(packet):
+            request = json.loads(packet)
+            assert request['method'] == 'turn/start'
+            turns.append(name)
+            if name == 'appearance_proposal':
+                assert clock[0] < 60
+            identity = str(len(turns))
+            turn = dict(id=identity, status='completed')
+            replies.append(dict(method='turn/started', params=dict(turn=turn)))
+            if name == 'appearance_proposal' and expiry == 'retry':
+                turn.update(status='failed', error=dict(message='at capacity'))
+            else:
+                payload = decisions[name]
+                if name == 'appearance_proposal' and expiry == 'correction':
+                    payload = {}  # Completed turn, but its invalid answer would require a correction.
+                    clock[0] = 60
+                text = json.dumps(dict(decision_kind=name, payload_json=json.dumps(payload)))
+                replies.append(dict(method='item/completed', params=dict(turnId=identity,
+                                                                          item=dict(type='agentMessage', text=text))))
+            if name == 'geometry_review_r001' and expiry == 'before proposal':
+                clock[0] = 60
+            replies.append(dict(method='turn/completed', params=dict(turn=turn)))
+            replies.append(dict(id=request['id'], result=dict(turn=turn)))
+
+        server = object.__new__(decision.AppServer)
+        server.ids = count(1)
+        server.log = log
+        server.process = SimpleNamespace(stdin=SimpleNamespace(write=write, flush=lambda: None))
+        server.read = lambda _: replies.popleft()
+        return server
+
+    monkeypatch.setattr(controller._DecisionThread, 'session', offline_session)
+    stage = 'geometry' if expiry == 'geometry review' else 'all'
     status = _main(root, 'run', '--config', run, '--modal', '--live', '--minutes', 1, '--rounds', 0, '--stage', stage)
-    assert turns == list(decisions)
-    assert [job['revision'] for job in fake_modal.jobs] == ['r001']
+    expected_turns = 4 if expiry == 'appearance review' else 3 if expiry in ('retry', 'correction') else 2
+    assert turns == list(decisions)[:expected_turns]
+    assert [job['revision'] for job in fake_modal.jobs] == (['r001', 'r002'] if expiry == 'appearance review' else ['r001'])
     assert fake_modal.events == ['app entered', 'sandbox terminated', 'app exited']
     response = capsys.readouterr()
-    if geometry_only:
-        assert status == 0 and json.loads(response.out)['revision'] == 'r001'
+    if expiry in ('geometry review', 'appearance review'):
+        assert status == 0
+        assert json.loads(response.out)['revision'] == ('r002' if expiry == 'appearance review' else 'r001')
     else:
         assert status == 1 and 'shared 1-minute' in response.err
         assert not (root / 'output/isaac/result.json').exists()

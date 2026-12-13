@@ -22,6 +22,7 @@ _KIT_WORKDIR = "/isaac-sim"
 _IMPORTS = "/tmp/aha3d-isaac-src"
 _KIT_FILES = ("kit.py", "modal_worker.py", "runner.py", "scene.py", "smoke.py")
 _PNG = b"\x89PNG\r\n\x1a\n"
+_AUTH_WAIT_SECONDS = 5
 _AUXILIARY_WAIT_SECONDS = 5
 
 
@@ -100,7 +101,7 @@ class ModalRenderer:
     def verify_authentication(self):
         """Check the host's Modal login without creating an App or Sandbox."""
         try:
-            self._modal.Client.from_env().hello()
+            _bounded_call(_AUTH_WAIT_SECONDS, lambda: self._modal.Client.from_env().hello())
         except Exception:
             raise RuntimeError("Could not verify Modal authentication; run `modal setup` and check connectivity") from None
 
