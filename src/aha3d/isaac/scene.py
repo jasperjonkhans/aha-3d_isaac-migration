@@ -107,8 +107,13 @@ def _light(value, label):
     return light
 
 
-def _view(value, label):
-    view = _record(value, label, ("slot", "width", "height", "K", "c2w"))
+def validate_view(view: dict, label: str = "view") -> tuple[int, tuple[float, ...], tuple[float, ...]]:
+    """Validate a calibrated view without importing USD.
+
+    Raise ValueError for unsupported calibration. The stage author uses the
+    returned slot, row-major USD transform and filmback parameters.
+    """
+    view = _record(view, label, ("slot", "width", "height", "K", "c2w"))
     slot, width, height = view["slot"], view["width"], view["height"]
     if (type(slot) is not int or slot < 0 or type(width) is not int or type(height) is not int
             or width <= 0 or height <= 0):
@@ -116,7 +121,9 @@ def _view(value, label):
     width = _number(width, f"{label}.width")
     height = _number(height, f"{label}.height")
     (fx, skew, cx), (yx, fy, cy), last = _matrix(view["K"], 3, f"{label}.K")
-    if fx <= 0 or fy <= 0 or skew != 0 or yx != 0 or last != (0, 0, 1):
+    if last != (0, 0, 1):
+        raise ValueError(f"{label}.K must have last row [0, 0, 1]")
+    if fx <= 0 or fy <= 0 or skew != 0 or yx != 0:
         raise ValueError(f"{label}.K must have positive focal lengths and no skew")
     c2w = _matrix(view["c2w"], 4, f"{label}.c2w")
     # Tolerate float32 pose roundoff, not scale, shear, or reflections.
@@ -181,7 +188,7 @@ def author(stage: Usd.Stage, scene: dict, views: list[dict]) -> dict[int, str]:
     scene = _record(scene, "scene", ("objects", "lights"))
     objects = _unique(scene["objects"], "scene.objects", _object, "id", nonempty=True)
     lights = _unique(scene["lights"], "scene.lights", _light, "id", nonempty=True)
-    cameras = _unique(views, "views", _view, 0)
+    cameras = _unique(views, "views", validate_view, 0)
     for name, obj in objects.items():
         if obj["shape"] == "mesh":
             obj["vertices"] = [Gf.Vec3f(*vertex) for vertex in obj["vertices"]]

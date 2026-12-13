@@ -1,40 +1,71 @@
 import copy
+import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
-pytest.importorskip("pxr")
-from pxr import Gf, Usd, UsdGeom, UsdLux, UsdShade
-
-from aha3d.isaac.scene import author
+from aha3d.isaac.scene import author, validate_view
 
 
 @pytest.fixture
 def scene():
+    pytest.importorskip("pxr")
     return {
         "objects": [
-            dict(id="crate", shape="box", center=[1, 2, 3], size=[2, 4, 6], rotation=[0, 0, 90],
-                 color=[0.1, 0.3, 0.7], roughness=0.25, metallic=0.8),
-            dict(id="ball", shape="sphere", center=[0, 0, 2], size=[1, 2, 1]),
-            dict(id="post", shape="cylinder", center=[0, 1, 1], size=[1, 1, 2]),
-            dict(id="panel", shape="mesh", center=[0, 0, 1], size=[2, 3, 4],
-                 vertices=[[-0.5, 0, 0], [0.5, 0, 0], [0.5, 0.25, 0], [-0.5, 0.25, 0], [0, 0, 0.5]],
-                 faces=[[0, 1, 2, 3], [0, 4, 1]]),
+            {"id": "crate", "shape": "box", "center": [1, 2, 3], "size": [2, 4, 6], "rotation": [0, 0, 90],
+             "color": [0.1, 0.3, 0.7], "roughness": 0.25, "metallic": 0.8},
+            {"id": "ball", "shape": "sphere", "center": [0, 0, 2], "size": [1, 2, 1]},
+            {"id": "post", "shape": "cylinder", "center": [0, 1, 1], "size": [1, 1, 2]},
+            {"id": "panel", "shape": "mesh", "center": [0, 0, 1], "size": [2, 3, 4],
+             "vertices": [[-0.5, 0, 0], [0.5, 0, 0], [0.5, 0.25, 0], [-0.5, 0.25, 0], [0, 0, 0.5]],
+             "faces": [[0, 1, 2, 3], [0, 4, 1]]},
         ],
         "lights": [
-            dict(id="sky", type="dome", intensity=0.25),
-            dict(id="lamp", type="sphere", intensity=150, center=[1, 2, 4], color=[1, 0.5, 0.25], radius=0.2),
-            dict(id="softbox", type="rect", intensity=250, center=[2, 3, 4], rotation=[90, 0, 0], width=2),
+            {"id": "sky", "type": "dome", "intensity": 0.25},
+            {"id": "lamp", "type": "sphere", "intensity": 150, "center": [1, 2, 4],
+             "color": [1, 0.5, 0.25], "radius": 0.2},
+            {"id": "softbox", "type": "rect", "intensity": 250, "center": [2, 3, 4],
+             "rotation": [90, 0, 0], "width": 2},
         ],
     }
 
 
 @pytest.fixture
 def view():
-    return dict(slot=7, width=713, height=485, K=[[540, 0, 296], [0, 460, 247], [0, 0, 1]],
-                c2w=[[0.6, 0, 0.8, 4], [0.8, 0, -0.6, -2], [0, 1, 0, 3], [0, 0, 0, 1]])
+    return {"slot": 7, "width": 713, "height": 485, "K": [[540, 0, 296], [0, 460, 247], [0, 0, 1]],
+            "c2w": [[0.6, 0, 0.8, 4], [0.8, 0, -0.6, -2], [0, 1, 0, 3], [0, 0, 0, 1]]}
+
+
+def test_validate_view_on_host_without_usd(view):
+    # Ignore site packages and PYTHONPATH even when the test environment includes usd-core.
+    probe = """
+import json
+import sys
+from aha3d.isaac.scene import validate_view
+validate_view(json.load(sys.stdin))
+assert "pxr" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-ES", "-c", probe], cwd=Path(__file__).resolve().parents[1] / "src",
+                   input=json.dumps(view), text=True, check=True)
+
+
+@pytest.mark.parametrize(("field", "row", "col", "error"), [
+    ("K", 0, 1, "skew"),
+    ("K", 1, 0, "skew"),
+    ("K", 2, 0, "last row"),
+    ("c2w", 3, 0, "affine"),
+])
+def test_validate_view_rejects_small_unsupported_terms_on_host(view, field, row, col, error):
+    view[field][row][col] = 1e-9
+    with pytest.raises(ValueError, match=f"slot 7.*{error}"):
+        validate_view(view, label="slot 7")
 
 
 def test_author_reopens_self_contained_scene_with_editable_usd_schemas(tmp_path, scene, view):
+    from pxr import Gf, Usd, UsdGeom, UsdLux, UsdShade
+
     path = str(tmp_path / "scene.usda")
     stage = Usd.Stage.CreateNew(path)
     unchanged = copy.deepcopy(scene)
@@ -94,6 +125,8 @@ def test_author_reopens_self_contained_scene_with_editable_usd_schemas(tmp_path,
 
 
 def test_author_reopened_asymmetric_camera_projects_opencv_pixel_centers(tmp_path, scene, view):
+    from pxr import Gf, Usd, UsdGeom
+
     path = str(tmp_path / "calibrated.usda")
     stage = Usd.Stage.CreateNew(path)
     paths = author(stage, scene, [view])
@@ -150,6 +183,8 @@ def test_author_reopened_asymmetric_camera_projects_opencv_pixel_centers(tmp_pat
     (("views", 0, "c2w", 0, 3), 1.7e308, "c2w translation"),
 ])
 def test_author_rejects_bad_payload_before_authoring(scene, view, path, value, error):
+    from pxr import Usd
+
     payload = dict(scene, views=[view])
     parent = payload
     for part in path[:-1]:
@@ -163,6 +198,8 @@ def test_author_rejects_bad_payload_before_authoring(scene, view, path, value, e
 
 
 def test_author_rejects_rtx_bounds_overflow_before_authoring(scene, view):
+    from pxr import Usd
+
     crate = scene["objects"][0]
     crate.update(center=[1.6e38, 0, 0], size=[3e38, 3e38, 1], rotation=[0, 0, 0])
     author(Usd.Stage.CreateInMemory(), scene, [view])
@@ -181,6 +218,8 @@ def test_author_rejects_rtx_bounds_overflow_before_authoring(scene, view):
 
 @pytest.mark.parametrize("group", ["objects", "lights", "views"])
 def test_author_rejects_duplicate_ids_and_slots(scene, view, group):
+    from pxr import Usd
+
     views = [view]
     values = views if group == "views" else scene[group]
     values.append(values[0].copy())

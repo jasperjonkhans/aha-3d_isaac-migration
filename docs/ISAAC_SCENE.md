@@ -40,6 +40,13 @@ raise `ValueError` before the stage is changed.
 
 Each view has a unique nonnegative integer `slot`, positive integer `width`
 and `height`, `K = [[fx,0,cx],[0,fy,cy],[0,0,1]]`, and rigid 4×4 `c2w`.
+On the host, call `aha3d.isaac.scene.validate_view(view, label="view")`
+before sending observations to a model. This uses only the Python standard
+library and raises `ValueError` on unsupported calibration. Both off-diagonal
+skew terms must be zero and the last rows of `K` and `c2w` must be exactly
+`[0,0,1]` and `[0,0,0,1]`. The author uses the same function to obtain the
+slot, row-major USD transform and filmback. The host may ignore its return value.
+
 The authored camera is `/World/Cameras/view_<slot>`. The input camera axes
 are OpenCV right/down/forward. Multiply the input column-vector pose by
 `diag(1,-1,-1,1)` on the right to get the USD right/up/back convention, then
