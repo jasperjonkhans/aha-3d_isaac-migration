@@ -6,7 +6,7 @@ import signal
 import subprocess
 from contextlib import suppress
 from pathlib import Path
-
+from tempfile import TemporaryDirectory
 
 _KIT_STARTUP_SHUTDOWN_SECONDS = 300
 _KIT_VIEW_TIMEOUT_SECONDS = 180
@@ -49,12 +49,13 @@ def evaluate(request: dict, directory: Path, *, isaac_python: str, gpu: int) -> 
     with request_path.open("x", encoding="utf-8") as file:
         file.write(payload)
 
-    env = os.environ.copy()
-    source = str(Path(__file__).resolve().parents[2])
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, (source, env.get("PYTHONPATH"))))
     command = [isaac_python, "-u", "-m", "aha3d.isaac.kit", str(request_path), str(gpu)]
     timeout = _KIT_STARTUP_SHUTDOWN_SECONDS + _KIT_VIEW_TIMEOUT_SECONDS * len(expected["renders"])
-    with log_path.open("xb") as log:
+    with log_path.open("xb") as log, TemporaryDirectory(prefix="aha3d-kit-") as imports:
+        # A wheel's package parent is the host site-packages, which can include an
+        # incompatible pxr or NumPy. Expose just aha3d to the Isaac interpreter.
+        Path(imports, "aha3d").symlink_to(Path(__file__).resolve().parents[1], target_is_directory=True)
+        env = dict(os.environ, PYTHONPATH=imports, PYTHONSAFEPATH="1", PYTHONNOUSERSITE="1")
         try:
             child = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT,
                                      start_new_session=True)

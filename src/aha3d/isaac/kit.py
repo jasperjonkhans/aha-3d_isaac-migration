@@ -6,7 +6,12 @@ import sys
 import time
 from pathlib import Path
 
-from .runner import _KIT_VIEW_TIMEOUT_SECONDS, _output_paths, _paths_for_revision, _require_unused
+from .runner import (
+    _KIT_VIEW_TIMEOUT_SECONDS,
+    _output_paths,
+    _paths_for_revision,
+    _require_unused,
+)
 
 
 def start_app(gpu: int):
@@ -18,7 +23,8 @@ def start_app(gpu: int):
     })
 
 
-def _render_projection(view):
+def render_projection(view):
+    """Return RTX raster, focal length and affine remap for a validated camera."""
     (fx, _, cx), (_, fy, cy), _ = view["K"]
     focal = max(fx, fy)
     sx, sy = focal / fx, focal / fy
@@ -52,7 +58,7 @@ def _capture_rgb(app, camera_path, size):
                 app.update()
                 rep.orchestrator.step(delta_time=0.0, rt_subframes=16, wait_for_render=True)
                 pixels = rgb.get_data()
-                if not pixels.size:
+                if pixels is None or not pixels.size:
                     continue
                 if (pixels.ndim != 3 or pixels.shape[:2] != size[::-1]
                         or pixels.shape[2] not in (3, 4) or pixels.dtype.name != "uint8"):
@@ -70,7 +76,7 @@ def _render_view(app, stage, true_path, view, output):
     from PIL import Image
     from pxr import Usd, UsdGeom
 
-    size, focal, affine = _render_projection(view)
+    size, focal, affine = render_projection(view)
     original = UsdGeom.Camera.Get(stage, true_path)
     path = f"/Aha3dRenderCamera_{view['slot']}"
     with Usd.EditContext(stage, stage.GetSessionLayer()):
@@ -92,20 +98,31 @@ def _render_view(app, stage, true_path, view, output):
             stage.RemovePrim(path)
 
 
-def evaluate_in_kit(app, request: dict, directory: Path) -> dict:
-    """Author on a new live Kit stage and return evidence from its calibrated views."""
+def _new_stage():
     import omni.replicator.core as rep
     import omni.timeline
     import omni.usd
 
+    context = omni.usd.get_context()
+    created = context.new_stage()
+    stage = context.get_stage()
+    if created is False or stage is None:
+        raise RuntimeError("Isaac Sim could not create a new live USD stage")
+    rep.orchestrator.set_capture_on_play(False)
+    timeline = omni.timeline.get_timeline_interface()
+    timeline.pause()
+    timeline.set_current_time(0.0)
+    timeline.commit()
+    return stage
+
+
+def evaluate_in_kit(app, request: dict, directory: Path) -> dict:
+    """Author on a new live Kit stage and return evidence from its calibrated views."""
     from .scene import author
 
     receipt = _paths_for_revision(request, directory)
     _require_unused(_output_paths(receipt))
-    context = omni.usd.get_context()
-    if not context.new_stage():
-        raise RuntimeError("Isaac Sim could not create a new live USD stage")
-    stage = context.get_stage()
+    stage = _new_stage()
     root = stage.GetRootLayer()
     # Discard Kit's new-stage template before authoring; never open or edit an input USD.
     root.Clear()
@@ -114,11 +131,6 @@ def evaluate_in_kit(app, request: dict, directory: Path) -> dict:
     if not root.Export(receipt["scene"]):
         raise RuntimeError(f"Could not save authored scene: {receipt['scene']}")
 
-    rep.orchestrator.set_capture_on_play(False)
-    timeline = omni.timeline.get_timeline_interface()
-    timeline.pause()
-    timeline.set_current_time(0.0)
-    timeline.commit()
     for view, render in zip(request["views"], receipt["renders"], strict=True):
         _render_view(app, stage, camera_paths[view["slot"]], view, render["path"])
     return receipt

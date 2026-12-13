@@ -1,15 +1,19 @@
 import fcntl
 import json
+import shlex
+import shutil
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
-from PIL import Image
 import pytest
+from PIL import Image
 
 from aha3d.isaac import runner
-from aha3d.isaac.kit import _render_projection
+from aha3d.isaac.kit import _capture_rgb, render_projection
 
 
 @pytest.fixture
@@ -59,6 +63,34 @@ print("fake Kit exit")
     }
     assert json.loads((directory / "kit_request.json").read_text()) == request
     assert (directory / "kit.log").read_text() == "fake Kit exit\n"
+
+
+def test_installed_worker_imports_kit_usd_instead_of_host_packages(revision, tmp_path, monkeypatch):
+    request, directory = revision
+    host = tmp_path / "host site-packages"
+    worker = host / "aha3d" / "isaac"
+    worker.mkdir(parents=True)
+    for module in ("kit.py", "runner.py"):
+        shutil.copy(Path(runner.__file__).with_name(module), worker)
+    (host / "pxr.py").write_text("raise RuntimeError('host USD leaked into Kit')")
+    monkeypatch.setattr(runner, "__file__", str(worker / "runner.py"))
+    monkeypatch.setenv("PYTHONPATH", str(host))
+
+    # Emulate python.sh adding Kit modules, then run the real worker up to app startup.
+    (tmp_path / "pxr.py").write_text("source = 'Kit USD'")
+    (tmp_path / "isaacsim.py").write_text("""
+from pxr import source
+def SimulationApp(config):
+    print(source, config["active_gpu"])
+    raise SystemExit(2)
+""")
+    executable = tmp_path / "python.sh"
+    executable.write_text('#!/bin/sh\nexport PYTHONPATH="$PYTHONPATH:$(dirname "$0")"\n'
+                          f'exec {shlex.quote(sys.executable)} -S "$@"\n')
+    executable.chmod(0o700)
+    with pytest.raises(RuntimeError, match="Isaac Sim failed"):
+        runner.evaluate(request, directory, isaac_python=str(executable), gpu=3)
+    assert (directory / "kit.log").read_text() == "Kit USD 3\n"
 
 
 @pytest.mark.parametrize("failure, message", [
@@ -140,7 +172,7 @@ def test_evaluate_never_overwrites_a_prior_artifact(revision):
 def test_render_projection_remaps_asymmetric_opencv_pixel_centers(revision):
     request, _ = revision
     view = request["views"][0]
-    (width, height), focal, affine = _render_projection(view)
+    (width, height), focal, affine = render_projection(view)
     assert focal == 137
     # Linear ramp in source pixel indices; its samples expose flips, scale and half-pixel errors.
     yy, xx = np.indices((height, width))
@@ -158,4 +190,26 @@ def test_render_projection_refuses_overscan_beyond_texture_limit(revision):
     view = request["views"][0]
     view["K"][0][0] = 0.01
     with pytest.raises(ValueError, match="View 7.*overscan"):
-        _render_projection(view)
+        render_projection(view)
+
+
+@pytest.mark.parametrize("wrong_size", [False, True])
+def test_rgb_capture_handles_unavailable_frames_and_releases_product(monkeypatch, wrong_size):
+    app, omni = Mock(), Mock()
+    rep = omni.replicator.core
+    for name, module in (("omni", omni), ("omni.replicator", omni.replicator), ("omni.replicator.core", rep)):
+        monkeypatch.setitem(sys.modules, name, module)
+    rgb = rep.annotators.get.return_value
+    product = rep.create.render_product.return_value
+    pixels = np.full((3, 5, 4), [11, 22, 33, 255], dtype=np.uint8)
+    rgb.get_data.side_effect = [None, np.empty(0), *([pixels] * 6)]
+    if wrong_size:
+        with pytest.raises(RuntimeError, match="uint8 RGB"):
+            _capture_rgb(app, "/Camera", (3, 5))
+    else:
+        image = _capture_rgb(app, "/Camera", (5, 3))
+        assert image.size == (5, 3) and image.getpixel((0, 0)) == (11, 22, 33)
+        assert rep.orchestrator.step.call_count == 8
+    rgb.attach.assert_called_once_with(product)
+    rgb.detach.assert_called_once_with()
+    product.destroy.assert_called_once_with()
