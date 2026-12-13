@@ -147,3 +147,18 @@ from any live reconstruction.
 For the private migration's Modal check, confirm the license and budget before
 launch. Limit it to one synthetic test and ten GPU minutes. Keep real room
 data and credentials out of uploads.
+
+Preview the optional launcher's manifest from the checkout root. This offline
+dry run needs no Modal SDK and performs no RTX rendering.
+
+```bash
+python tools/isaac/modal_smoke.py
+```
+
+For the paid RTX test, review the six source files listed from Git `HEAD`,
+install `modal==1.7.0` on the host and authenticate locally. After accepting
+NVIDIA's license and approving the cost, add `--launch-once --eula-already-accepted`
+to the command. The launcher sends only those committed files to one L40S
+sandbox with a 540-second lifetime limit. It never retries automatically.
+The checkout-local receipt at `.runtime/isaac-modal-smoke.jsonl` blocks a
+second submission. If interrupted, check the Modal dashboard for the run status.
