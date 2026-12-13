@@ -149,7 +149,8 @@ def _settings(geometry, appearance):
 
 
 def reconstruct(inputs, out, *, isaac_python, gpu, geometry, appearance, reference=None,
-                evaluate_revision: Callable[[dict, Path], dict] | None = None):
+                evaluate_revision: Callable[[dict, Path], dict] | None = None,
+                check_render_budget: Callable[[], None] | None = None):
     """Evaluate new immutable revisions; publish a result only after model review."""
     rounds = _settings(geometry, appearance)
     if type(gpu) is not int or gpu < 0:
@@ -228,6 +229,8 @@ def reconstruct(inputs, out, *, isaac_python, gpu, geometry, appearance, referen
             context, images = _attach_candidates(best)
             layout = [dict((key, value) for key, value in obj.items() if key not in ('vertices', 'faces'))
                       for obj in base_scene['objects']]
+            if check_render_budget is not None:
+                check_render_budget()
             look = ask_payload(agent, 'appearance_proposal',
                                f'{NO_TOOLS}\n{_COMPARISON_GUIDE}\nMatch photographed materials and lighting without '
                                'changing geometry. Provide linear base RGB, roughness and metallic for each object ID, '

@@ -2,8 +2,10 @@
 import builtins
 import json
 import os
+import signal
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -147,6 +149,23 @@ def test_modal_live_preflight_happens_before_writes_and_model(project, monkeypat
     assert not (root / 'output').exists()
 
 
+@pytest.mark.parametrize('missing', [True, False])
+def test_modal_live_run_verifies_authentication_before_setup_or_model(project, fake_modal, monkeypatch, capsys, missing):
+    root, run = project
+    check = fake_modal.sdk.Client.from_env if missing else fake_modal.client.hello
+    check.side_effect = RuntimeError('private SDK detail')
+    monkeypatch.setattr(cli, '_load_inputs', _unexpected)
+    monkeypatch.setattr(controller, '_thread', _unexpected)
+    assert _main(root, 'run', '--config', run, '--modal', '--live') == 1
+    error = capsys.readouterr().err
+    assert 'verify Modal authentication' in error and 'private SDK detail' not in error
+    check.assert_called_once_with()
+    fake_modal.sdk.App.assert_not_called()
+    fake_modal.sdk.Image.from_registry.assert_not_called()
+    fake_modal.sdk.Sandbox.create.assert_not_called()
+    assert not (root / 'output').exists()
+
+
 def test_modal_live_smoke_prints_local_artifacts_and_cleans_up(tmp_path, fake_modal, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(controller, '_thread', _unexpected)
@@ -206,8 +225,14 @@ def test_modal_live_run_uses_renderer_evaluate_in_real_controller(project, fake_
         name = record['name']
         record['attempts'].append({})
         turns.append(name)
+        assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)
+        assert signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
         assert thread.state['transport'] == 'app-server'
         if name == 'geometry_proposal':
+            fake_modal.sdk.Client.from_env.assert_called_once_with()
+            fake_modal.client.hello.assert_called_once_with()
+            fake_modal.sdk.App.assert_not_called()
+            fake_modal.sdk.Image.from_registry.assert_not_called()
             fake_modal.sdk.Sandbox.create.assert_not_called()
             assert [Path(path).name for path in attached] == ['photo_0.png']
         else:
@@ -233,3 +258,45 @@ def test_modal_live_run_uses_renderer_evaluate_in_real_controller(project, fake_
     assert fake_modal.sdk.Sandbox.create.call_args.kwargs['timeout'] == 180
     assert fake_modal.events == ['app entered', 'sandbox terminated', 'app exited']
     assert (root / 'source.png').read_bytes() == photo
+
+
+@pytest.mark.parametrize('geometry_only', [True, False])
+def test_modal_expired_budget_allows_review_but_not_appearance_proposal(
+        project, fake_modal, monkeypatch, capsys, geometry_only):
+    root, run = project
+    clock = [0]
+    monkeypatch.setattr(modal_runner, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    scene = {'objects': [{'id': 'chair', 'shape': 'box', 'center': [0, 0, 4], 'size': [1, 1, 1]}],
+             'lights': [{'id': 'fill', 'type': 'dome', 'intensity': 1000}]}
+    decisions = {'geometry_proposal': scene,
+                 'geometry_review_r001': dict(selected_revision='r001', reason='Good alignment', next_scene=None)}
+    turns = []
+    comparison_evidence = controller.comparison_evidence
+
+    def compare(*args):
+        evidence = comparison_evidence(*args)
+        if geometry_only:
+            clock[0] = 60  # Expiry before final review must not prevent selection.
+        return evidence
+
+    def offline_turn(thread, directory, record, text, attached):
+        name = record['name']
+        turns.append(name)
+        if name == 'geometry_review_r001':
+            clock[0] = 60  # Host review can consume the whole remaining Sandbox budget.
+        record['attempts'].append({})
+        return json.dumps(dict(decision_kind=name, payload_json=json.dumps(decisions[name])))
+
+    monkeypatch.setattr(controller, 'comparison_evidence', compare)
+    monkeypatch.setattr(controller._DecisionThread, '_turn', offline_turn)
+    stage = 'geometry' if geometry_only else 'all'
+    status = _main(root, 'run', '--config', run, '--modal', '--live', '--minutes', 1, '--rounds', 0, '--stage', stage)
+    assert turns == list(decisions)
+    assert [job['revision'] for job in fake_modal.jobs] == ['r001']
+    assert fake_modal.events == ['app entered', 'sandbox terminated', 'app exited']
+    response = capsys.readouterr()
+    if geometry_only:
+        assert status == 0 and json.loads(response.out)['revision'] == 'r001'
+    else:
+        assert status == 1 and 'shared 1-minute' in response.err
+        assert not (root / 'output/isaac/result.json').exists()

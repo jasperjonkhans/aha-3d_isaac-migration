@@ -39,8 +39,10 @@ class FakeModal:
         self.fs = SimpleNamespace(copy_from_local=self.copy_from_local, write_text=self.write_text,
                                   read_bytes=self.read_bytes)
         self.box = SimpleNamespace(filesystem=self.fs, exec=self.exec, terminate=self.terminate)
+        self.client = SimpleNamespace(hello=Mock())
         self.sdk = SimpleNamespace(
             __version__="1.7.0", App=Mock(return_value=SimpleNamespace(run=self.app)),
+            Client=SimpleNamespace(from_env=Mock(return_value=self.client)),
             Image=SimpleNamespace(from_registry=Mock(return_value="projected image")),
             Sandbox=SimpleNamespace(create=Mock(return_value=self.box)),
             exception=SimpleNamespace(SandboxFilesystemNotFoundError=FakeNotFound,

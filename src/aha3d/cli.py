@@ -348,8 +348,10 @@ def _cmd_run(args, root: Path) -> int:
         from .isaac.modal_runner import ModalRenderer
 
         with ModalRenderer(minutes=minutes) as renderer:
+            renderer.verify_authentication()
             inputs = _load_inputs(run['input'], out)
-            result = reconstruct(inputs, out, **options, evaluate_revision=renderer.evaluate)
+            result = reconstruct(inputs, out, **options, evaluate_revision=renderer.evaluate,
+                                 check_render_budget=renderer.check_render_budget)
     else:
         inputs = _load_inputs(run['input'], out)
         result = reconstruct(inputs, out, **options)

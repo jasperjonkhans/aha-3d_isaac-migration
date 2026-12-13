@@ -10,10 +10,11 @@ optional appearance pass can improve the materials and lights.
 for a synthetic smoke or a prepared reconstruction. Preview offline; get the
 owner's approval before any paid run.
 
-**Validation status.** The latest host suite passed 220 CPU tests on Python
-3.12. One authorized [synthetic Modal RTX smoke](docs/SETUP.md#modal-verification)
-passed on Isaac Sim 6.2. Real-room reconstruction on Modal, hosted-model
-reconstruction and Pi3X inference remain unverified.
+**Validation status.** The host CPU suite runs offline. One authorized
+[synthetic Modal RTX smoke](docs/SETUP.md#modal-verification) passed on Isaac Sim
+6.2 at commit `9d0026d`. Later Modal changes were tested offline only. Real-room
+reconstruction on Modal, hosted-model reconstruction and Pi3X inference remain
+unverified.
 
 ## Remote-agent handoff
 

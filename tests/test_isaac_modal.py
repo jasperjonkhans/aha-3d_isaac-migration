@@ -1,8 +1,11 @@
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
+import time
+from itertools import chain, repeat
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -269,6 +272,77 @@ def test_modal_total_deadline_covers_render_polling_and_host_wait(fake_modal, tm
     assert len(fake_modal.jobs) == 1
     fake_modal.sdk.Sandbox.create.assert_called_once()
     assert fake_modal.events[-2:] == ["sandbox terminated", "app exited"]
+
+
+@pytest.mark.parametrize("operation", ["filesystem", "exec wait"])
+def test_modal_deadline_interrupts_stuck_sdk_wait(fake_modal, tmp_path, monkeypatch, operation):
+    clock = Mock(side_effect=chain([0], repeat(59.95)))
+    monkeypatch.setattr(modal_runner, "time", SimpleNamespace(monotonic=clock))
+    cancellation_waits = []
+
+    def stuck(*_):
+        try:
+            time.sleep(5)
+        except BaseException:
+            # The pinned SDK's sync adapter catches the interrupt and waits again for cancellation.
+            cancellation_waits.append(True)
+            time.sleep(5)
+            raise
+
+    if operation == "filesystem":
+        fake_modal.fs.copy_from_local = stuck
+    else:
+        fake_modal.box.exec = Mock(return_value=SimpleNamespace(wait=stuck))
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="shared 1-minute"), modal_runner.ModalRenderer(minutes=1) as renderer:
+        renderer.evaluate(smoke.smoke_request(), tmp_path)
+    assert time.monotonic() - started < 2
+    assert cancellation_waits == [True]
+    assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)
+    assert signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
+    assert not list(tmp_path.iterdir())
+    assert fake_modal.events == ["app entered", "sandbox terminated", "app exited"]
+    fake_modal.sdk.Sandbox.create.assert_called_once()
+
+
+def test_modal_bounds_diagnostics_and_cleanup_without_masking_render_error(fake_modal, tmp_path, monkeypatch):
+    monkeypatch.setattr(modal_runner, "_AUXILIARY_WAIT_SECONDS", 0.05)
+    fake_modal.render = lambda *_: None
+    fake_modal.worker.poll = lambda: 5
+    read_bytes = fake_modal.fs.read_bytes
+
+    def read(remote):
+        if remote == modal_worker._LOG:
+            time.sleep(5)
+        return read_bytes(remote)
+
+    fake_modal.fs.read_bytes = read
+    fake_modal.box.terminate = Mock(side_effect=lambda **_: time.sleep(5))
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="worker exited with status 5.*No Kit log"), \
+            modal_runner.ModalRenderer(minutes=1) as renderer:
+        renderer.evaluate(smoke.smoke_request(), tmp_path)
+    assert time.monotonic() - started < 2
+    fake_modal.box.terminate.assert_called_once_with(wait=True)
+    assert fake_modal.events == ["app entered", "app exited"]
+    assert not list(tmp_path.iterdir())
+
+
+def test_modal_preserves_existing_alarm(fake_modal):
+    def host_alarm(*_):
+        pytest.fail("Unexpected host alarm")
+
+    previous = signal.signal(signal.SIGALRM, host_alarm)
+    signal.setitimer(signal.ITIMER_REAL, 10)
+    try:
+        with pytest.raises(RuntimeError, match="existing SIGALRM"), modal_runner.ModalRenderer(minutes=1):
+            pytest.fail("Acquired a renderer with an active host alarm")
+        assert signal.getsignal(signal.SIGALRM) is host_alarm
+        assert 0 < signal.getitimer(signal.ITIMER_REAL)[0] <= 10
+        assert fake_modal.events == []
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def test_modal_does_not_overwrite_artifacts(fake_modal, tmp_path):

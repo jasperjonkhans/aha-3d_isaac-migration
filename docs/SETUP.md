@@ -176,8 +176,10 @@ The JSON result reports marker errors and paths to the downloaded `scene.usda`,
 `scene_edited.usda`, `view_7.png` and `view_2.png`.
 
 **Prepared reconstruction:** The following live version of the preview renders
-one geometry proposal and reviews it. It can incur both Modal and model
-charges. Check that the input and data sharing have been approved.
+one geometry proposal and reviews it. The CLI verifies Modal authentication
+before the first model call and starts the App and Sandbox only at the first
+render. It can incur both Modal and model charges. Check that the input and
+data sharing have been approved.
 
 ```bash
 ACCEPT_EULA=Y aha3d run --modal --config runs/my_room/run.json \
@@ -203,14 +205,19 @@ revision. The sandbox starts at the first render and reuses one Kit process;
 Kit cold start, transfers and idle time waiting for the host's model calls all
 use that same lifetime. Image preparation and model work can add wall time and
 charges outside it; this is **not a dollar cap**. Leave room for cold starts.
-On failure or timeout there is no automatic replacement or local fallback.
-Keep partial outputs, inspect `kit.log` if available, and check the Modal
-dashboard if interrupted or cleanup is uncertain. Any approved retry needs a
-fresh output directory.
+Once the sandbox is allocated, SDK render waits use the remaining budget.
+Live Modal needs a Unix main thread with no pre-existing `SIGALRM` handler or
+active timer. Diagnostic and cleanup waits have separate short limits. A review of already
+rendered revisions can finish after the sandbox expires, but a new appearance
+proposal cannot start then. On failure or timeout there is no automatic
+replacement or local fallback. Keep partial outputs, inspect `kit.log` if
+available, and check the Modal dashboard if interrupted or cleanup is uncertain.
+Any approved retry needs a fresh output directory.
 
 ### Modal verification
 
-Exactly one authorized synthetic live smoke ran on an L40S with Isaac Sim 6.2.
+Exactly one authorized synthetic live smoke ran on an L40S with Isaac Sim 6.2
+at early PR commit `9d0026d`; later changes were verified offline only.
 The sandbox cap was 600 seconds; the 456-second end-to-end wall time is not
 a billing measurement. Both PNGs decoded (320 × 224 and 192 × 144). The maximum
 of four measured marker reprojection errors rounded up to 0.185 px. Both native
@@ -239,9 +246,7 @@ dashboard.
 
 ## CPU tests
 
-The latest suite passed 220 CPU tests on Python 3.12. The earlier 158-test
-suite passed on Python 3.11–3.14. Use the host environment from the repository
-root.
+Use the host environment from the repository root.
 
 ```bash
 python -m pip install pytest usd-core
