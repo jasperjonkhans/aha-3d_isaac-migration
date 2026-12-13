@@ -1,4 +1,7 @@
-# Interactive Browser Export
+# Interactive Browser Export (AHA-3D 1.0 archive)
+
+> These instructions apply to upstream Blender scenes at `90ce269`. The current
+> [Isaac CLI](CONFIG.md) writes USD and has no browser export command.
 
 AHA-3D can convert a saved Blender room scene into a self-contained interactive WebGL page (`demo.html`) with zero runtime CDN dependencies.
 
