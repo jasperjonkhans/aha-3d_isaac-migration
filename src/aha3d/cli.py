@@ -1,10 +1,9 @@
-"""Native Isaac reconstruction CLI and standalone Pi3X input preparation.
+"""Native Isaac reconstruction, optional Modal rendering, and Pi3X input preparation.
 
-``run`` passes validated positional Inputs, an output directory, resolved model
-options, one GPU, the Isaac executable and an optional reference NPZ to the
+``run`` passes validated positional Inputs and a choice of renderer to the
 controller. The controller owns revisions and returns the selected USD and its
 evidence; the CLI prints that result as JSON and treats only status ``ok`` as
-success. Pi3X source-frame extraction is the only CLI-owned output of ``run``.
+success. Pi3X source-frame extraction is the only CLI-owned artifact of ``run``.
 """
 from __future__ import annotations
 
@@ -20,6 +19,7 @@ from . import runtime as rt_helpers
 from .io import read
 
 IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff'})
+_DEFAULT_MODAL_MINUTES = 10
 
 
 def _default_root() -> Path:
@@ -134,7 +134,16 @@ def _output_dir(run, override=None) -> Path:
     return out
 
 
+def _check_modal_runtime_override(args) -> None:
+    if args.runtime is not None:
+        raise ValueError('--runtime cannot be used with --modal; Modal does not use a local runtime profile')
+
+
 def _cmd_check_config(args, root: Path) -> int:
+    if args.modal:
+        _check_modal_runtime_override(args)
+        if not args.config:
+            raise ValueError('check-config --modal requires --config <run.json>')
     if not args.config and not args.runtime:
         print('aha3d check-config: provide --config <run.json> and/or --runtime <runtime.json>', file=sys.stderr)
         return 1
@@ -157,7 +166,7 @@ def _cmd_check_config(args, root: Path) -> int:
                     _output_dir(run_cfg)
                 except (OSError, ValueError) as exc:
                     errors.append(str(exc))
-            if runtime_spec is None:
+            if not args.modal and runtime_spec is None:
                 runtime_spec = run_cfg.get('runtime')
             if run_cfg:
                 geom, app = run_cfg['geometry'], run_cfg['appearance']
@@ -169,14 +178,19 @@ def _cmd_check_config(args, root: Path) -> int:
                     ('Appearance', f'enabled={app["enabled"]} mode={app["mode"]} model={app["model"]}'),
                 ]
 
-    rt_path = cfg.resolve_runtime_path(root, runtime_spec)
-    rows.append(('Runtime config', str(rt_path)))
-    try:
-        runtime_cfg = cfg.load_runtime(runtime_spec, root, check_exists=True)
-    except (OSError, ValueError) as exc:
-        errors.append(str(exc))
+    if args.modal:
+        from .isaac.modal_runner import GPU
+
+        rows += [('Backend', 'Modal'), ('GPU', f'{GPU} (Sandbox index 0)')]
     else:
-        rows += [('Isaac Python', runtime_cfg['isaac_python']), ('GPU', str(runtime_cfg['gpu']))]
+        rt_path = cfg.resolve_runtime_path(root, runtime_spec)
+        rows.append(('Runtime config', str(rt_path)))
+        try:
+            runtime_cfg = cfg.load_runtime(runtime_spec, root, check_exists=True)
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+        else:
+            rows += [('Isaac Python', runtime_cfg['isaac_python']), ('GPU', str(runtime_cfg['gpu']))]
 
     print('AHA-3D Configuration Check (Isaac Sim)')
     _print_table(rows)
@@ -248,13 +262,55 @@ def _load_inputs(paths: dict, out: Path):
     return Inputs(manifest, paths['cameras'])
 
 
+def _modal_plan(out: Path, minutes: int, *, mode: str, artifacts: list[str]) -> dict:
+    from .isaac.modal_runner import GPU, ISAAC_IMAGE
+
+    return {
+        'status': 'preview', 'backend': 'modal', 'mode': mode, 'out': str(out),
+        'image': ISAAC_IMAGE, 'gpu_type': GPU, 'gpu': 0, 'minutes': minutes,
+        'sandbox_timeout_seconds': minutes * 60, 'artifacts': artifacts,
+    }
+
+
+def _cmd_modal_smoke(args, _root: Path) -> int:
+    out = args.out.resolve()
+    if args.out.is_symlink() or out.exists():
+        raise ValueError(f'Choose a new directory for the Modal smoke: {args.out}')
+    minutes = args.minutes or _DEFAULT_MODAL_MINUTES
+    if not args.live:
+        print(json.dumps(_modal_plan(out, minutes, mode='smoke', artifacts=[
+            'scene.usda', 'scene_edited.usda', 'view_7.png', 'view_2.png',
+        ]), indent=2))
+        return 0
+
+    from .isaac.modal_runner import ModalRenderer
+
+    with ModalRenderer(minutes=minutes) as renderer:
+        out.mkdir(parents=True, exist_ok=False)
+        result = renderer.smoke(out)
+    print(json.dumps(result, indent=2))
+    return 0 if result.get('status') == 'ok' else 1
+
+
 def _cmd_run(args, root: Path) -> int:
-    run = cfg.load_run_config(args.config, root, check_exists=not args.dry_run)
-    runtime_spec = args.runtime if args.runtime is not None else run['runtime']
-    runtime = cfg.load_runtime(runtime_spec, root, check_exists=not args.dry_run)
+    if args.modal:
+        _check_modal_runtime_override(args)
+        if args.gpus is not None:
+            raise ValueError('--gpus cannot be used with --modal; the Sandbox GPU index is fixed to 0')
+    elif args.live or args.minutes is not None:
+        raise ValueError('--live and --minutes require --modal for reconstruction')
+
+    preview = args.dry_run or (args.modal and not args.live)
+    run = cfg.load_run_config(args.config, root, check_exists=not preview)
+    if args.modal:
+        isaac_python, gpu = None, 0
+    else:
+        runtime_spec = args.runtime if args.runtime is not None else run['runtime']
+        runtime = cfg.load_runtime(runtime_spec, root, check_exists=not preview)
+        isaac_python = runtime['isaac_python']
+        gpu = args.gpus if args.gpus is not None else runtime['gpu']
 
     out = _output_dir(run, args.out)
-    gpu = args.gpus if args.gpus is not None else runtime['gpu']
     if gpu < 0:
         raise ValueError('--gpus must be a nonnegative GPU index')
     geometry, appearance = run['geometry'], run['appearance']
@@ -272,21 +328,42 @@ def _cmd_run(args, root: Path) -> int:
     if args.stage is not None:
         appearance['enabled'] = args.stage == 'all'
 
-    if args.dry_run:
-        print(json.dumps({
-            'backend': 'isaac', 'out': str(out), 'isaac_python': runtime['isaac_python'], 'gpu': gpu,
-            'input': run['input'], 'geometry': geometry, 'appearance': appearance,
-        }, indent=2))
+    minutes = args.minutes or _DEFAULT_MODAL_MINUTES
+    if preview:
+        if args.modal:
+            plan = _modal_plan(out, minutes, mode='reconstruction', artifacts=[
+                'isaac/result.json', 'isaac/r*/scene.usda', 'isaac/r*/view_*.png', 'isaac/r*/comparison_*.png',
+            ])
+        else:
+            plan = {'backend': 'isaac', 'out': str(out), 'isaac_python': isaac_python, 'gpu': gpu}
+        print(json.dumps(dict(plan, input=run['input'], geometry=geometry, appearance=appearance), indent=2))
         return 0
 
     from .isaac.controller import reconstruct
 
-    inputs = _load_inputs(run['input'], out)
     reference = run['input'].get('reference')
-    result = reconstruct(inputs, out, isaac_python=runtime['isaac_python'], gpu=gpu, geometry=geometry,
-                         appearance=appearance, reference=Path(reference) if reference else None)
+    options = dict(isaac_python=isaac_python, gpu=gpu, geometry=geometry, appearance=appearance,
+                   reference=Path(reference) if reference else None)
+    if args.modal:
+        from .isaac.modal_runner import ModalRenderer
+
+        with ModalRenderer(minutes=minutes) as renderer:
+            inputs = _load_inputs(run['input'], out)
+            result = reconstruct(inputs, out, **options, evaluate_revision=renderer.evaluate)
+    else:
+        inputs = _load_inputs(run['input'], out)
+        result = reconstruct(inputs, out, **options)
     print(json.dumps(result, indent=2))
     return 0 if result.get('status') == 'ok' else 1
+
+
+def _add_modal_options(parser: argparse.ArgumentParser) -> None:
+    execution = parser.add_mutually_exclusive_group()
+    execution.add_argument('--dry-run', action='store_true', help='Print the plan without starting execution')
+    execution.add_argument('--live', action='store_true',
+                           help='Enable billable Modal execution (requires ACCEPT_EULA=Y)')
+    parser.add_argument('--minutes', type=int, choices=range(1, 11), metavar='1..10',
+                        help=f'Total Modal GPU Sandbox lifetime in minutes (default: {_DEFAULT_MODAL_MINUTES}, not per revision)')
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -314,9 +391,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument('--force', action='store_true', help='Overwrite existing config files')
 
     # check-config
-    p_check = subs.add_parser('check-config', help='Validate native reconstruction config, Isaac executable and input paths')
+    p_check = subs.add_parser('check-config', help='Validate native reconstruction config and input paths')
     p_check.add_argument('--config', type=Path, default=None, help='Path to run.json')
-    p_check.add_argument('--runtime', default=None, help='Override runtime profile path or name')
+    p_check.add_argument('--runtime', default=None, help='Override local runtime profile path or name')
+    p_check.add_argument('--modal', action='store_true', help='Check a run config without a local Isaac profile')
 
     # prep
     p_prep = subs.add_parser('prep', help='Prepare Pi3X reference geometry and cameras from a video or photograph')
@@ -337,8 +415,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = subs.add_parser('run', help='Reconstruct an editable USD scene in Isaac Sim from a run.json config')
     p_run.add_argument('--config', type=Path, required=True, help='Path to run.json')
     p_run.add_argument('--out', type=Path, default=None, help='Override output directory from run.json')
-    p_run.add_argument('--runtime', default=None, help='Override runtime profile path or name')
-    p_run.add_argument('--gpus', type=int, help='Single NVIDIA GPU index (default: runtime.gpu)')
+    p_run.add_argument('--runtime', default=None, help='Override local runtime profile path or name')
+    p_run.add_argument('--gpus', type=int, help='Local NVIDIA GPU index (default: runtime.gpu)')
+    p_run.add_argument('--modal', action='store_true', help='Use Modal rendering (offline preview unless --live is set)')
     p_run.add_argument('--stage', choices=('geometry', 'all'), help='Run geometry alone or with appearance')
     p_run.add_argument('--model', help='Override model ID for geometry and appearance')
     p_run.add_argument('--appearance-mode', choices=('full',), help='Native appearance supports full mode')
@@ -348,7 +427,11 @@ def build_parser() -> argparse.ArgumentParser:
         '--object-coverage', choices=cfg.OBJECT_COVERAGE_LEVELS,
         help='Override geometry.object_coverage (all visible objects [default] or main furniture)',
     )
-    p_run.add_argument('--dry-run', action='store_true', help='Print resolved Isaac settings without starting reconstruction')
+    _add_modal_options(p_run)
+
+    p_smoke = subs.add_parser('modal-smoke', help='Preview or run the synthetic Isaac GPU smoke on Modal')
+    p_smoke.add_argument('--out', type=Path, required=True, help='New output directory for smoke artifacts')
+    _add_modal_options(p_smoke)
 
     return parser
 
@@ -362,6 +445,7 @@ def main(argv=None) -> int:
         'check-config': _cmd_check_config,
         'prep': _cmd_prep,
         'run': _cmd_run,
+        'modal-smoke': _cmd_modal_smoke,
     }
     try:
         return handlers[args.command](args, root)

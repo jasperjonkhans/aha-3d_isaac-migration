@@ -1,7 +1,9 @@
 """Bounded AHA-3D reconstruction from calibrated observations to editable Isaac USD."""
 import json
 import re
+from collections.abc import Callable
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 
 from aha3d.engine.decision import NO_TOOLS, UNUSED_FEATURES, Thread, ask_payload
@@ -146,11 +148,14 @@ def _settings(geometry, appearance):
     return rounds
 
 
-def reconstruct(inputs, out, *, isaac_python, gpu, geometry, appearance, reference=None):
+def reconstruct(inputs, out, *, isaac_python, gpu, geometry, appearance, reference=None,
+                evaluate_revision: Callable[[dict, Path], dict] | None = None):
     """Evaluate new immutable revisions; publish a result only after model review."""
     rounds = _settings(geometry, appearance)
     if type(gpu) is not int or gpu < 0:
         raise ValueError('gpu must be a nonnegative integer')
+    if evaluate_revision is None:
+        evaluate_revision = partial(_evaluate, isaac_python=isaac_python, gpu=gpu)
     run = Path(out).resolve() / 'isaac'
     run.mkdir(parents=True, exist_ok=False)
     views, sources = prepare_views(inputs, run / 'source')
@@ -171,8 +176,7 @@ def reconstruct(inputs, out, *, isaac_python, gpu, geometry, appearance, referen
         directory = run / revision
         directory.mkdir()
         write(directory / 'proposal.json', scene)
-        receipt = _evaluate(dict(revision=revision, scene=scene, views=views), directory,
-                            isaac_python=isaac_python, gpu=gpu)
+        receipt = evaluate_revision(dict(revision=revision, scene=scene, views=views), directory)
         candidate = dict(stage=stage, **comparison_evidence(receipt, revision, directory, views, sources))
         write(directory / 'evidence.json', candidate)
         history.append(candidate)
