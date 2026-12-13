@@ -3,13 +3,13 @@ import json
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
 import pytest
+from PIL import Image
 
 from aha3d.engine.decision import DecisionError
 from aha3d.isaac import controller
+from aha3d.isaac.evidence import prepare_views, reference_measurements
 from aha3d.video_input.fixed_inputs import Inputs
-
 
 SCENE = {
     'objects': [{'id': 'floor', 'shape': 'box', 'center': [0, 0, -0.05], 'size': [5, 5, 0.1]},
@@ -152,6 +152,72 @@ def test_reconstruct_selects_reviewed_revisions_and_preserves_geometry(monkeypat
     assert len(requests) == 3
 
 
+def test_pi3x_intrinsics_preserve_pixel_centers_across_both_resizes(tmp_path):
+    inputs = make_inputs(tmp_path, size=(1280, 720))
+    data = inputs.cameras
+    data['processed_size_wh'] = [560, 322]
+    first, second = data['frames']
+    first.pop('intrinsics_source')
+    first['intrinsics'] = [[420, 0, 251.5], [0, 322, 120.25], [0, 0, 1]]
+    second['intrinsics'] = first['intrinsics']
+    inputs.cameras_path.write_text(json.dumps(data))
+    inputs = Inputs(inputs.frames_path, inputs.cameras_path)
+    np.testing.assert_allclose(inputs.K(0), [[960, 0, 575.5], [0, 720, 269.5], [0, 0, 1]])
+    np.testing.assert_array_equal(inputs.K(1), second['intrinsics_source'])
+    views, _ = prepare_views(inputs, tmp_path / 'photos')
+    assert (views[0]['width'], views[0]['height']) == (960, 540)
+    np.testing.assert_allclose(views[0]['K'], [[720, 0, 431.5], [0, 540, 202], [0, 0, 1]])
+    del data['calibration_mode']
+    inputs.cameras_path.write_text(json.dumps(data))
+    inferred = Inputs(inputs.frames_path, inputs.cameras_path)
+    for slot in (0, 1):
+        np.testing.assert_array_equal(inferred.K(slot), inputs.K(slot))
+
+
+@pytest.mark.parametrize(('field', 'row', 'column', 'value', 'error'), [
+    ('intrinsics_source', 0, 1, 1e-9, 'no skew'),
+    ('intrinsics_source', 1, 0, -1e-9, 'no skew'),
+    ('intrinsics_source', 2, 0, 1e-9, 'intrinsics'),
+    ('intrinsics_source', 0, 0, True, 'numeric'),
+    ('c2w', 3, 0, 1e-9, 'rigid camera pose'),
+    ('c2w', 0, 3, '1.0', 'numeric'),
+    ('c2w', 0, 3, 1e100, 'float range'),
+    ('intrinsics_source', 0, 2, 50_000, 'overscan'),
+])
+def test_invalid_unsampled_camera_fails_before_model(monkeypatch, tmp_path, field, row, column, value, error):
+    inputs = make_inputs(tmp_path, count=7)
+    # Slot 2 is outside the five review views [0, 1, 3, 4, 6].
+    inputs.cameras['frames'][2][field][row][column] = value
+    inputs.cameras_path.write_text(json.dumps(inputs.cameras))
+    calls, _ = fake_transport(monkeypatch, {})
+    with pytest.raises(ValueError, match=error):
+        reconstruct(Inputs(inputs.frames_path, inputs.cameras_path), tmp_path / 'out')
+    assert not calls
+
+
+@pytest.mark.parametrize('size', [None, [0, 32], [64], [True, 16]])
+def test_invalid_pi3x_raster_is_rejected(tmp_path, size):
+    inputs = make_inputs(tmp_path)
+    inputs.cameras['processed_size_wh'] = size
+    first = inputs.cameras['frames'][0]
+    first['intrinsics'] = first.pop('intrinsics_source')
+    inputs.cameras_path.write_text(json.dumps(inputs.cameras))
+    with pytest.raises(ValueError, match='processed_size_wh'):
+        Inputs(inputs.frames_path, inputs.cameras_path)
+
+
+@pytest.mark.parametrize(('kind', 'payload'), [
+    ('manifest', {'frames': None}), ('cameras', {'frames': [None]}), ('cameras', []),
+    ('manifest', {'frames': [{}], 'size_wh': None}),
+])
+def test_malformed_input_documents_fail_cleanly(tmp_path, kind, payload):
+    inputs = make_inputs(tmp_path)
+    path = inputs.frames_path if kind == 'manifest' else inputs.cameras_path
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match='frames|raster'):
+        Inputs(inputs.frames_path, inputs.cameras_path)
+
+
 def test_pi3x_evidence_and_geometry_only_zero_rounds(monkeypatch, tmp_path):
     inputs = make_inputs(tmp_path)
     reference = tmp_path / 'reference_samples.npz'
@@ -171,6 +237,55 @@ def test_pi3x_evidence_and_geometry_only_zero_rounds(monkeypatch, tmp_path):
                                     depth_p10_p50_p90_m=[2, 2, 2])]
     assert pi3x[1]['cells'][0]['depth_p10_p50_p90_m'] == [3, 3, 3]
     assert '"depth_p10_p50_p90_m":[2.0,2.0,2.0]' in decisions[0]['prompt']
+
+
+def test_partial_reference_uses_pixel_edges_and_world_vertices(tmp_path):
+    inputs = make_inputs(tmp_path, size=(120, 80))
+    del inputs.cameras['world_transform']
+    views, _ = prepare_views(inputs, tmp_path / 'photos')
+    # These are pixel-center coordinates. The first is inside the left edge, the
+    # second crosses into the next grid cell, and the third is outside the right edge.
+    pixels = np.array([[-0.25, 0, 1], [19.75, 19.75, 1], [119.75, 20, 1]])
+    camera = pixels @ np.linalg.inv(inputs.K(1)).T * 2
+    pose = inputs.pose(1)
+    vertices = camera @ pose[:3, :3].T + pose[:3, 3]
+    transform = np.eye(4)
+    transform[0, 3] = 100
+    reference = tmp_path / 'samples.npz'
+    np.savez(reference, vertices=vertices, frame_slot=[0, 0, 0], frame_indices=[15], world_transform=transform)
+    first, second = reference_measurements(reference, views, inputs)
+    assert first['cells'] == []
+    assert [row['cell_xy'] for row in second['cells']] == [[0, 0], [1, 1]]
+    assert second['cells'][0]['median_world_xyz_m'] == vertices[0].round(3).tolist()
+    assert second['cells'][0]['depth_p10_p50_p90_m'] == [2, 2, 2]
+
+
+@pytest.mark.parametrize(('metadata', 'error'), [
+    ({'frame_indices': [99]}, 'do not match any source frame'),
+    ({'world_transform': np.eye(3)}, '4x4 world transform'),
+    ({'world_transform': np.full((4, 4), np.nan)}, 'finite'),
+])
+def test_unrelated_or_malformed_reference_stops_before_model(monkeypatch, tmp_path, metadata, error):
+    reference = tmp_path / 'samples.npz'
+    np.savez(reference, vertices=[[0, 2, 0]], frame_slot=[0], **({'frame_indices': [10]} | metadata))
+    calls, _ = fake_transport(monkeypatch, {})
+    with pytest.raises(ValueError, match=error):
+        reconstruct(make_inputs(tmp_path), tmp_path / 'out', reference=reference)
+    assert not calls
+
+
+@pytest.mark.parametrize('bad_reference', ['empty', 'array', 'missing_keys'])
+def test_invalid_sample_archive_fails_cleanly(monkeypatch, tmp_path, bad_reference):
+    reference = tmp_path / 'samples.npz'
+    with reference.open('wb') as stream:
+        if bad_reference == 'array':
+            np.save(stream, np.zeros(3))
+        elif bad_reference == 'missing_keys':
+            np.savez(stream, points=np.zeros(3))
+    calls, _ = fake_transport(monkeypatch, {})
+    with pytest.raises(ValueError, match='reference NPZ'):
+        reconstruct(make_inputs(tmp_path), tmp_path / 'out', reference=reference)
+    assert not calls
 
 
 def test_misaligned_reference_is_rejected_before_decisions(monkeypatch, tmp_path):

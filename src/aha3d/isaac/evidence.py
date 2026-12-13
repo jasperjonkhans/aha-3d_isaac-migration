@@ -1,8 +1,14 @@
 """Calibrated source observations and revision-local comparison evidence."""
 from pathlib import Path
+from zipfile import BadZipFile
 
 import numpy as np
 from PIL import Image, ImageDraw
+
+from aha3d.video_input.frames import resize_intrinsics
+
+from .kit import render_projection
+from .scene import validate_view
 
 
 def prepare_views(inputs, directory):
@@ -10,16 +16,18 @@ def prepare_views(inputs, directory):
     width, height = inputs.size
     scale = min(1.0, 960 / max(width, height))
     target = max(1, round(width * scale)), max(1, round(height * scale))
-    sx, sy = target[0] / width, target[1] / height
-    # Pillow resizes in edge coordinates; OpenCV K uses integer-indexed pixel centers.
-    raster_scale = np.array([[sx, 0, (sx - 1) / 2], [0, sy, (sy - 1) / 2], [0, 0, 1]])
     count = len(inputs.frames)
+    selected = set(np.linspace(0, count - 1, min(5, count), dtype=int).tolist())
     views, sources = [], []
     directory.mkdir()
-    for slot in np.linspace(0, count - 1, min(5, count), dtype=int).tolist():
-        frame = inputs.frames[slot]
+    for slot, frame in enumerate(inputs.frames):
         view = dict(slot=slot, width=target[0], height=target[1],
-                    K=(raster_scale @ inputs.K(slot)).tolist(), c2w=inputs.pose(slot).tolist())
+                    K=resize_intrinsics(inputs.K(slot), inputs.size, target).tolist(), c2w=inputs.pose(slot).tolist())
+        # Reject unusable calibrations before paying for a proposal, even on unsampled slots.
+        validate_view(view, label=f'views[{slot}]')
+        render_projection(view)
+        if slot not in selected:
+            continue
         path = directory / f'photo_{slot}.png'
         with Image.open(frame['path']) as image:
             image.convert('RGB').resize(target, Image.Resampling.LANCZOS).save(path)
@@ -28,22 +36,38 @@ def prepare_views(inputs, directory):
     return views, sources
 
 
-def reference_measurements(path, views, sources, world_transform):
+def reference_measurements(path, views, inputs):
     """Project Pi3X samples from each matching source frame into the render raster."""
-    with np.load(path, allow_pickle=False) as data:
-        xyz, slots, ids = (data[key] for key in ('vertices', 'frame_slot', 'frame_indices'))
-        if world_transform is not None and 'world_transform' in data:
-            sample_transform = data['world_transform']
-            if sample_transform.shape != (4, 4) or not np.allclose(sample_transform, world_transform, atol=1e-4):
-                raise ValueError('Pi3X reference and camera world transforms differ')
+    try:
+        archive = np.load(path, allow_pickle=False)
+        if not isinstance(archive, np.lib.npyio.NpzFile):
+            raise ValueError('Expected an archive, got a single array')
+        with archive:
+            xyz, slots, ids = (archive[key] for key in ('vertices', 'frame_slot', 'frame_indices'))
+            sample_transform = archive.get('world_transform')
+    except (BadZipFile, EOFError, KeyError, ValueError) as exc:
+        raise ValueError(f'Cannot read Pi3X reference NPZ: {exc}') from exc
+    # Pi3X already writes aligned vertices. Transforms, if present, describe their basis.
+    camera_transform = inputs.cameras.get('world_transform')
+    for transform in (sample_transform, camera_transform):
+        if transform is not None:
+            matrix = np.asarray(transform)
+            if matrix.shape != (4, 4) or matrix.dtype.kind not in 'fiu' or not np.isfinite(matrix).all():
+                raise ValueError('Expected a finite 4x4 world transform')
+    if (sample_transform is not None and camera_transform is not None and
+            not np.allclose(sample_transform, camera_transform, atol=1e-4, rtol=0)):
+        raise ValueError('Pi3X reference and camera world transforms differ')
     if (xyz.ndim != 2 or xyz.shape[1] != 3 or xyz.dtype.kind not in 'fiu' or not np.isfinite(xyz).all() or
             slots.shape != (len(xyz),) or ids.ndim != 1 or
             slots.dtype.kind not in 'iu' or ids.dtype.kind not in 'iu' or
-            np.any(slots < 0) or np.any(slots >= len(ids)) or len(set(ids.tolist())) != len(ids)):
+            np.any(slots < 0) or np.any(slots >= len(ids)) or np.any(ids < 0) or len(set(ids.tolist())) != len(ids)):
         raise ValueError('Invalid Pi3X reference sample arrays')
     rows = []
     sample_ids = ids[slots]
-    for view, source in zip(views, sources):
+    if not np.isin(sample_ids, [frame['source_frame'] for frame in inputs.frames]).any():
+        raise ValueError('Pi3X reference samples do not match any source frame')
+    for view in views:
+        source = inputs.frames[view['slot']]
         pose = np.asarray(view['c2w'])
         points = xyz[sample_ids == source['source_frame']]
         local = (points - pose[:3, 3]) @ pose[:3, :3]
@@ -51,7 +75,8 @@ def reference_measurements(path, views, sources, world_transform):
         points, local = points[forward], local[forward]
         pixels = local @ np.asarray(view['K']).T
         uv = pixels[:, :2] / pixels[:, 2:3]
-        cells = uv / [view['width'], view['height']] * [6, 4]
+        # Raster edges are -0.5 and size-0.5 in integer pixel-center coordinates.
+        cells = (uv + 0.5) / [view['width'], view['height']] * [6, 4]
         probes = []
         for y in range(4):
             for x in range(6):

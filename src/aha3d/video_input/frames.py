@@ -24,10 +24,16 @@ def timeline_end(manifest):
 
 def extract(inputs_json, out):
     """Write frame_NNNNNN.png for every Pi3X frame and manifest.json; returns the manifest."""
-    meta = read(inputs_json)
-    out = Path(out).resolve()
+    out = Path(out)
+    if out.is_symlink():
+        raise ValueError(f'Frame directory must not be a symlink: {out}')
+    out = out.resolve()
+    inputs_json = Path(inputs_json)
+    if out.is_relative_to(inputs_json.parent.resolve()) or out.is_relative_to(inputs_json.resolve().parent):
+        raise ValueError('Choose a frame directory outside the prepared Pi3X bundle')
     if out.exists():
         raise ValueError('Frame directory already exists: ' + str(out))
+    meta = read(inputs_json)
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent, prefix='.source-frames-') as staging:
         staged = Path(staging) / 'frames'
@@ -137,19 +143,32 @@ def spread(manifest, count):
     return sorted({round(i * (n - 1) / (count - 1)) for i in range(count)})
 
 
+def resize_intrinsics(k, source_size, target_size):
+    """Resize an OpenCV camera with the same pixel-center mapping as Pillow."""
+    import numpy as np
+    scale = np.asarray(target_size, float) / source_size
+    result = np.array(k, dtype=float)
+    if result.shape != (3, 3):
+        raise ValueError('Camera intrinsics must be a 3x3 matrix')
+    if tuple(source_size) == tuple(target_size):
+        return result
+    result[:2, :2] *= scale[:, None]
+    result[:2, 2] = (result[:2, 2] + 0.5) * scale - 0.5
+    return result
+
+
 def source_intrinsics(cameras, size, slot):
-    """Source-raster K; explicit calibrated mode preserves each recorded camera."""
+    """Use the recorded source camera or invert Pi3X's whole-frame resize."""
+    if cameras.get('calibration_mode', 'per_frame') != 'per_frame':
+        raise ValueError('Unsupported camera calibration_mode, expected per_frame')
     frame = cameras['frames'][slot]
-    if cameras.get('calibration_mode') == 'per_frame':
-        if 'intrinsics_source' in frame:
-            return frame['intrinsics_source']
-        import numpy as np
-        k = np.asarray(frame['intrinsics'], float).copy()
-        k[0] *= size[0] / cameras['processed_size_wh'][0]
-        k[1] *= size[1] / cameras['processed_size_wh'][1]
-        return k.tolist()
-    f = intrinsics(cameras, size)['focal_px']
-    return [[f, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1]]
+    if 'intrinsics_source' in frame:
+        return frame['intrinsics_source']
+    processed = cameras.get('processed_size_wh')
+    if (not isinstance(processed, (list, tuple)) or len(processed) != 2 or
+            any(type(axis) is not int or axis <= 0 for axis in processed)):
+        raise ValueError('Expected positive integer processed_size_wh for camera intrinsics')
+    return resize_intrinsics(frame['intrinsics'], processed, size).tolist()
 
 
 def calibrated_preview(size, views, percent=100):

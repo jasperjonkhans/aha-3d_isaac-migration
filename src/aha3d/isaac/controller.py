@@ -1,12 +1,16 @@
 """Bounded AHA-3D reconstruction from calibrated observations to editable Isaac USD."""
-from contextlib import closing
 import json
-from pathlib import Path
 import re
+from contextlib import closing
+from pathlib import Path
 
 from aha3d.engine.decision import NO_TOOLS, UNUSED_FEATURES, Thread, ask_payload
 from aha3d.io import write
-from aha3d.oss_config import DEFAULT_APPEARANCE_MODEL, DEFAULT_GEOMETRY_MODEL, REASONING_EFFORTS
+from aha3d.oss_config import (
+    DEFAULT_APPEARANCE_MODEL,
+    DEFAULT_GEOMETRY_MODEL,
+    REASONING_EFFORTS,
+)
 
 from .evidence import comparison_evidence, prepare_views, reference_measurements
 
@@ -150,8 +154,7 @@ def reconstruct(inputs, out, *, isaac_python, gpu, geometry, appearance, referen
     run = Path(out).resolve() / 'isaac'
     run.mkdir(parents=True, exist_ok=False)
     views, sources = prepare_views(inputs, run / 'source')
-    measurements = (reference_measurements(reference, views, sources, inputs.cameras.get('world_transform'))
-                    if reference is not None else None)
+    measurements = reference_measurements(reference, views, inputs) if reference is not None else None
     observation = dict(cameras=views, source_frames=[row['source_frame'] for row in sources], pi3x=measurements)
     write(run / 'observations.json', observation)
     source_images = [row['photo'] for row in sources]
