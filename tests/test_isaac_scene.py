@@ -93,7 +93,7 @@ def test_author_reopens_self_contained_scene_with_editable_usd_schemas(tmp_path,
     assert UsdGeom.Camera.Get(stage, paths[7]) and UsdGeom.Camera.Get(stage, paths[2])
 
 
-def test_author_reopened_camera_projects_opencv_pixels(tmp_path, scene, view):
+def test_author_reopened_asymmetric_camera_projects_opencv_pixel_centers(tmp_path, scene, view):
     path = str(tmp_path / "calibrated.usda")
     stage = Usd.Stage.CreateNew(path)
     paths = author(stage, scene, [view])
@@ -107,8 +107,9 @@ def test_author_reopened_camera_projects_opencv_pixels(tmp_path, scene, view):
         world = Gf.Vec4d(4 + 0.6 * x + 0.8 * z, -2 + 0.8 * x - 0.6 * z, 3 + y, 1)
         clip = world * frustum.ComputeViewMatrix() * frustum.ComputeProjectionMatrix()
         assert clip[3] > 0
-        pixel = ((1 + clip[0] / clip[3]) * width / 2, (1 - clip[1] / clip[3]) * height / 2)
-        assert pixel == pytest.approx((u, v), abs=1e-4)
+        edge_x = (1 + clip[0] / clip[3]) * width / 2
+        edge_y = (1 - clip[1] / clip[3]) * height / 2
+        assert (edge_x - 0.5, edge_y - 0.5) == pytest.approx((u, v), abs=1e-4)
 
 
 @pytest.mark.parametrize(("path", "value", "error"), [
@@ -119,6 +120,8 @@ def test_author_reopened_camera_projects_opencv_pixels(tmp_path, scene, view):
     (("objects", 0, "shape"), "asset", "shape"),
     (("objects", 0, "center"), [0, float("nan"), 0], "center"),
     (("objects", 0, "size"), [0, 1, 1], "size"),
+    (("objects", 0, "size"), [1e-100, 1, 1], "size transform"),
+    (("objects", 0, "center"), [1.7e308, 0, 0], "center transform"),
     (("objects", 0, "rotation"), "0 0 0", "rotation"),
     (("objects", 0, "color"), [1, -0.1, 0], "color"),
     (("objects", 0, "roughness"), True, "roughness"),
@@ -132,6 +135,7 @@ def test_author_reopened_camera_projects_opencv_pixels(tmp_path, scene, view):
     (("lights", 0, "intensity"), -1, "intensity"),
     (("lights", 0, "intensity"), 1e100, "USD float range"),
     (("lights", 1, "center"), None, "center"),
+    (("lights", 1, "center"), [0, 1.7e308, 0], "center transform"),
     (("lights", 1, "radius"), float("inf"), "radius"),
     (("lights", 2, "radius"), 1, "unknown fields"),
     (("lights", 2, "height"), -1, "height"),
@@ -143,6 +147,7 @@ def test_author_reopened_camera_projects_opencv_pixels(tmp_path, scene, view):
     (("views", 0, "c2w", 0, 0), 2, "rigid"),
     (("views", 0, "c2w", 2, 1), -1, "right-handed"),
     (("views", 0, "c2w", 3, 0), 0.1, "affine"),
+    (("views", 0, "c2w", 0, 3), 1.7e308, "c2w translation"),
 ])
 def test_author_rejects_bad_payload_before_authoring(scene, view, path, value, error):
     payload = dict(scene, views=[view])
@@ -155,6 +160,23 @@ def test_author_rejects_bad_payload_before_authoring(scene, view, path, value, e
     with pytest.raises(ValueError, match=error):
         author(stage, payload, views)
     assert not stage.GetRootLayer().rootPrims
+
+
+def test_author_rejects_rtx_bounds_overflow_before_authoring(scene, view):
+    crate = scene["objects"][0]
+    crate.update(center=[1.6e38, 0, 0], size=[3e38, 3e38, 1], rotation=[0, 0, 0])
+    author(Usd.Stage.CreateInMemory(), scene, [view])
+    stage = Usd.Stage.CreateInMemory()
+    unchanged = stage.GetRootLayer().ExportToString()
+    crate["rotation"] = [0, 0, 45]
+    with pytest.raises(ValueError, match="transform bounds exceed RTX float range"):
+        author(stage, scene, [view])
+    assert stage.GetRootLayer().ExportToString() == unchanged
+
+    crate.update(center=[1.7e308, 0, 0], size=[1.7e308, 1, 1])
+    with pytest.raises(ValueError, match="center transform"):
+        author(stage, scene, [view])
+    assert stage.GetRootLayer().ExportToString() == unchanged
 
 
 @pytest.mark.parametrize("group", ["objects", "lights", "views"])

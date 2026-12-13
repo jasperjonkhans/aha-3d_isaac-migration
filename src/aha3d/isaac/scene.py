@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 
 _FOCAL_LENGTH = 0.5  # 50 mm on a metre stage; projection only depends on the ratios.
+_FLOAT32_MAX = float.fromhex("0x1.fffffep127")
 
 
 def _record(value, label, required, optional=()):
@@ -32,13 +33,11 @@ def _number(value, label, *, low=-sys.float_info.max, high=sys.float_info.max, p
 
 
 def _usd_float(value, label):
-    try:
+    if abs(value) <= _FLOAT32_MAX:
         encoded, = struct.unpack("f", struct.pack("f", value))
-    except OverflowError as exc:
-        raise ValueError(f"{label} is outside USD float range") from exc
-    if not math.isfinite(encoded) or (value and not encoded):
-        raise ValueError(f"{label} is outside USD float range")
-    return encoded
+        if encoded or not value:
+            return encoded
+    raise ValueError(f"{label} is outside USD float range")
 
 
 def _vector(value, length, label, **bounds):
@@ -129,9 +128,12 @@ def _view(value, label):
                    for i, a in enumerate(rotation) for j, b in enumerate(rotation[:i + 1]))
             or not all(math.isclose(a, b, abs_tol=2e-4) for a, b in zip(cross, z))):
         raise ValueError(f"{label}.c2w must be a right-handed rigid affine transform")
+    for row in c2w[:3]:
+        _usd_float(row[3], f"{label}.c2w translation")
+    # OpenCV indices name pixel centers; the USD filmback spans raster edges.
     aperture = tuple(_usd_float(x, f"{label}.K filmback") for x in (
         _FOCAL_LENGTH * width / fx, _FOCAL_LENGTH * height / fy,
-        _FOCAL_LENGTH * (width / 2 - cx) / fx, _FOCAL_LENGTH * (cy - height / 2) / fy,
+        _FOCAL_LENGTH * (width / 2 - (cx + 0.5)) / fx, _FOCAL_LENGTH * ((cy + 0.5) - height / 2) / fy,
     ))
     # USD looks along -Z with +Y up, and Gf uses row vectors.
     transform = tuple(sign * component for column, sign in zip(zip(*c2w), (1, -1, -1, 1))
@@ -153,6 +155,25 @@ def _unique(values, label, parse, key, *, nonempty=False):
     return parsed
 
 
+def _check_rtx_transform(Gf, record, extent, label):
+    for key in ("center", "rotation", "size"):
+        for value in record.get(key, ()):
+            _usd_float(value, f"{label}.{key} transform")
+    if extent is None:
+        return
+    # Match the authored scale and RotateXYZ ops, then check before and after translation.
+    x, y, z = record["rotation"]
+    rotation = (Gf.Rotation(Gf.Vec3d.XAxis(), x) * Gf.Rotation(Gf.Vec3d.YAxis(), y)
+                * Gf.Rotation(Gf.Vec3d.ZAxis(), z))
+    scale = Gf.Matrix4d().SetScale(Gf.Vec3d(*record.get("size", (1, 1, 1))))
+    bounds = Gf.BBox3d(Gf.Range3d(*(Gf.Vec3d(*p) for p in extent)),
+                      scale * Gf.Matrix4d().SetRotate(rotation)).ComputeAlignedRange()
+    for bound in (bounds.GetMin(), bounds.GetMax()):
+        if any(not max(abs(offset), abs(center + offset)) <= _FLOAT32_MAX
+               for center, offset in zip(record["center"], bound)):
+            raise ValueError(f"{label} transform bounds exceed RTX float range")
+
+
 def author(stage: Usd.Stage, scene: dict, views: list[dict]) -> dict[int, str]:
     """Populate an empty live stage; the caller owns saving it and setting render rasters."""
     from pxr import Gf, Sdf, UsdGeom, UsdLux, UsdShade
@@ -161,6 +182,20 @@ def author(stage: Usd.Stage, scene: dict, views: list[dict]) -> dict[int, str]:
     objects = _unique(scene["objects"], "scene.objects", _object, "id", nonempty=True)
     lights = _unique(scene["lights"], "scene.lights", _light, "id", nonempty=True)
     cameras = _unique(views, "views", _view, 0)
+    for name, obj in objects.items():
+        if obj["shape"] == "mesh":
+            obj["vertices"] = [Gf.Vec3f(*vertex) for vertex in obj["vertices"]]
+            obj["extent"] = UsdGeom.Mesh.ComputeExtent(obj["vertices"])
+        else:
+            obj["extent"] = [Gf.Vec3f(-0.5), Gf.Vec3f(0.5)]
+        _check_rtx_transform(Gf, obj, obj["extent"], f"scene.objects.{name}")
+    for name, light in lights.items():
+        extent = None
+        if light["type"] != "dome":
+            half = ((light["radius"],) * 3 if light["type"] == "sphere"
+                    else (light["width"] / 2, light["height"] / 2, 0))
+            extent = (tuple(-x for x in half), half)
+        _check_rtx_transform(Gf, light, extent, f"scene.lights.{name}")
 
     world = UsdGeom.Xform.Define(stage, "/World")
     stage.SetDefaultPrim(world.GetPrim())
@@ -178,7 +213,6 @@ def author(stage: Usd.Stage, scene: dict, views: list[dict]) -> dict[int, str]:
     for name, obj in objects.items():
         shape = obj["shape"]
         prim = shapes[shape].Define(stage, f"/World/Objects/{name}")
-        extent = [Gf.Vec3f(-0.5), Gf.Vec3f(0.5)]
         if shape == "box":
             prim.CreateSizeAttr(1.0)
         elif shape in ("sphere", "cylinder"):
@@ -187,13 +221,11 @@ def author(stage: Usd.Stage, scene: dict, views: list[dict]) -> dict[int, str]:
                 prim.CreateHeightAttr(1.0)
                 prim.CreateAxisAttr(UsdGeom.Tokens.z)
         else:
-            points = [Gf.Vec3f(*vertex) for vertex in obj["vertices"]]
-            extent = UsdGeom.Mesh.ComputeExtent(points)
-            prim.CreatePointsAttr(points)
+            prim.CreatePointsAttr(obj["vertices"])
             prim.CreateFaceVertexCountsAttr([len(face) for face in obj["faces"]])
             prim.CreateFaceVertexIndicesAttr([i for face in obj["faces"] for i in face])
             prim.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
-        prim.CreateExtentAttr(extent)
+        prim.CreateExtentAttr(obj["extent"])
         place(prim, obj)
         prim.AddScaleOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(*obj["size"]))
 

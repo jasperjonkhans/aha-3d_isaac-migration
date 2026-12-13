@@ -32,8 +32,9 @@ local -Z. Mesh vertices are XYZ vectors in `[-0.5,0.5]` before scaling, and face
 are polygons of three or more distinct zero-based vertex indices. Meshes have
 no subdivision. Colors are linear RGB; each channel, roughness and metallic
 are in `[0,1]`. Light intensity is a nonnegative USD intensity; light dimensions
-are strictly positive. Unknown fields, malformed values, duplicates and
-non-finite numbers raise `ValueError` before the stage is changed.
+are strictly positive. Unknown fields, malformed values, duplicates, non-finite
+numbers, and transforms or rotated/translated bounds outside RTX's float range
+raise `ValueError` before the stage is changed.
 
 ## Camera calibration
 
@@ -52,12 +53,15 @@ author the following filmback:
 | --- | --- |
 | `horizontalAperture` | `f * w / fx` |
 | `verticalAperture` | `f * h / fy` |
-| `horizontalApertureOffset` | `f * (w/2 - cx) / fx` |
-| `verticalApertureOffset` | `f * (cy - h/2) / fy` |
+| `horizontalApertureOffset` | `f * (w/2 - (cx + 0.5)) / fx` |
+| `verticalApertureOffset` | `f * ((cy + 0.5) - h/2) / fy` |
 
-The signs account for a top-left raster and USD's upward camera Y. Using these
-apertures unmodified at `w × h` gives the pixel coordinates
-`(fx * X/Z + cx, fy * Y/Z + cy)` for an OpenCV camera-space point `(X,Y,Z)`.
+OpenCV uses integer indices at pixel centers, whereas USD's frustum spans
+raster edges. The half-pixel offsets convert the principal point to edge
+coordinates; the signs account for a top-left raster and USD's upward camera Y.
+After projecting at `w × h`, subtract `0.5` from each edge coordinate to recover
+OpenCV pixel indices `(fx * X/Z + cx, fy * Y/Z + cy)` for an OpenCV camera-space
+point `(X,Y,Z)`.
 Do not conform filmback to the raster aspect ratio: that can change one focal
 length. If RTX cannot use the calibrated filmback directly, render via a
 transient centered camera and resample to the requested raster, leaving the
@@ -65,7 +69,8 @@ original calibrated cameras in the saved scene. The view records supply raster
 sizes; those sizes are not properties of the camera schema.
 
 CPU verification (a test environment with `pytest` and `usd-core`) uses a real
-save/reopen and projects known points with the reopened camera's Gf frustum:
+save/reopen and projects known pixel centers with the reopened Gf frustum for
+a rotated camera with unequal focal lengths and an off-center principal point:
 
 ```sh
 PYTHONPATH=src python -m pytest -q tests/test_isaac_scene.py
