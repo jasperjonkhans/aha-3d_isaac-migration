@@ -16,6 +16,7 @@ from .smoke import _MARKERS, smoke_request
 ISAAC_IMAGE = "nvcr.io/nvidia/isaac-sim:6.2.0"
 GPU = "L40S"
 _MODAL_VERSION = "1.7.0"
+_KIT_WORKDIR = "/isaac-sim"
 _IMPORTS = "/tmp/aha3d-isaac-src"
 _KIT_FILES = ("kit.py", "modal_worker.py", "runner.py", "scene.py", "smoke.py")
 _PNG = b"\x89PNG\r\n\x1a\n"
@@ -69,13 +70,19 @@ class ModalRenderer:
 
     def _start(self):
         modal = self._modal
-        image = modal.Image.from_registry(ISAAC_IMAGE, setup_dockerfile_commands=["ENTRYPOINT []"])
-        app = self._session.enter_context(modal.App("aha3d-isaac").run())
+        image = modal.Image.from_registry(ISAAC_IMAGE, setup_dockerfile_commands=[
+            "ENTRYPOINT []", "ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics",
+        ])
+        app_run = modal.App("aha3d-isaac", include_source=False).run()
+        app = app_run.__enter__()
+        # Modal reports exceptions passed to the app context on exit. Host errors stay local.
+        self._session.callback(app_run.__exit__, None, None, None)
         self._session.callback(self._terminate)
         seconds = self._minutes * 60
         self._box = modal.Sandbox.create(
             "sleep", "infinity", app=app, image=image, gpu=GPU, timeout=seconds,
-            cpu=8, memory=32768, workdir="/isaac-sim", env={"ACCEPT_EULA": "Y"},
+            cpu=8, memory=32768, workdir=_KIT_WORKDIR, env={"ACCEPT_EULA": "Y"},
+            block_network=True, include_oidc_identity_token=False,
         )
         self._deadline = time.monotonic() + seconds
         self._fs = self._box.filesystem
@@ -87,11 +94,16 @@ class ModalRenderer:
                 raise _RenderError(f"Missing regular Isaac worker source {name}; reinstall AHA-3D")
             self._fs.copy_from_local(source, f"{_IMPORTS}/aha3d/isaac/{name}")
         self._check_deadline()
+        # The root-side filesystem helper need not preserve readable modes for Kit's user.
+        if self._box.exec("chmod", "-R", "u=rwX,go=rX", _IMPORTS).wait() != 0:
+            raise _RenderError("Could not make the Modal Isaac worker source readable by Kit")
+        self._check_deadline()
         # Isaac's python.sh adds Kit's paths to this isolated package projection.
         self._worker = self._box.exec(
-            "runuser", "-u", "isaac-sim", "--", "env", f"PYTHONPATH={_IMPORTS}",
-            "PYTHONSAFEPATH=1", "PYTHONNOUSERSITE=1", "/bin/sh", "-c",
-            f"exec ./python.sh -u -m aha3d.isaac.modal_worker > {_LOG} 2>&1",
+            "runuser", "-u", "isaac-sim", "--", "env", "-u", "PRIVACY_CONSENT", "-u", "PRIVACY_USERID",
+            f"PYTHONPATH={_IMPORTS}", "PYTHONSAFEPATH=1", "PYTHONNOUSERSITE=1", "PYTHONOPTIMIZE=0",
+            "/bin/sh", "-c", f"umask 077; exec ./python.sh -u -m aha3d.isaac.modal_worker </dev/null > {_LOG} 2>&1",
+            workdir=_KIT_WORKDIR,
         )
 
     def _timeout(self):
@@ -147,7 +159,11 @@ class ModalRenderer:
             pending = request_path + ".pending"
             self._fs.write_text(payload, pending)
             self._check_deadline()
-            if self._box.exec("mv", pending, request_path).wait() != 0:
+            # Give only Kit's user access to the completed request before publishing it atomically.
+            if self._box.exec(
+                "/bin/sh", "-ec", 'chown -- isaac-sim "$1"; chmod 0600 -- "$1"; exec mv -- "$1" "$2"',
+                "sh", pending, request_path,
+            ).wait() != 0:
                 raise _RenderError("Could not publish the Modal Isaac render request")
             receipt = self._wait_for_receipt(remote)
             expected = dict(local, scene=str(remote / paths[0].name), renders=[
@@ -158,8 +174,12 @@ class ModalRenderer:
                 expected.update(status="ok", edited_scene=str(remote / paths[-1].name),
                                 reprojection_errors_px=errors)
                 local.update(status="ok", edited_scene=str(paths[-1]), reprojection_errors_px=errors)
+            sizes = receipt.pop("artifact_bytes", None) if isinstance(receipt, dict) else None
             if receipt != expected or any(type(render["slot"]) is not int for render in receipt["renders"]):
                 raise _RenderError("Modal Isaac receipt did not match the requested revision and artifacts")
+            if (not isinstance(sizes, dict) or set(sizes) != {path.name for path in paths}
+                    or any(type(size) is not int or size <= 0 for size in sizes.values())):
+                raise _RenderError("Modal Isaac receipt did not include valid artifact byte counts")
             artifacts = []
             for path in paths:
                 self._check_deadline()
@@ -167,6 +187,8 @@ class ModalRenderer:
                     data = self._fs.read_bytes(str(remote / path.name))
                 except self._modal.exception.SandboxFilesystemNotFoundError:
                     raise _RenderError(f"Missing Modal Isaac artifact: {path.name}") from None
+                if len(data) != sizes[path.name]:
+                    raise _RenderError(f"Incomplete Modal Isaac artifact transfer: {path.name}")
                 if not data.startswith(_PNG if path.suffix == ".png" else b"#usda 1.0"):
                     raise _RenderError(f"Invalid Modal Isaac artifact: {path.name}")
                 artifacts.append(data)
@@ -177,13 +199,17 @@ class ModalRenderer:
             self._check_deadline()
             message = (str(exc) if isinstance(exc, _RenderError) else
                        "Modal Isaac render failed; check Modal authentication, Sandbox availability, and Isaac Kit startup")
-            # Keep raw SDK errors out of the CLI; retain Kit's diagnostics if still available.
+            # Keep raw SDK errors out of the CLI; retain Kit's diagnostics locally if available.
             if self._box is not None:
+                hint = ". No Kit log was available"
                 with suppress(Exception):
                     log = self._fs.read_bytes(_LOG)
-                    with (directory / "kit.log").open("xb") as file:
-                        file.write(log)
-                    message += f". See {directory / 'kit.log'}"
+                    if log:
+                        log_path = directory / "kit.log"
+                        with log_path.open("xb") as file:
+                            file.write(log)
+                        hint = f". See {log_path}"
+                message += hint
             raise RuntimeError(message) from None
 
         for path, data in zip(paths, artifacts, strict=True):

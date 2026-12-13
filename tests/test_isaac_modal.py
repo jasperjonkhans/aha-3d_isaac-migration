@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import shlex
@@ -12,7 +13,10 @@ import pytest
 from PIL import Image, ImageDraw
 
 from aha3d.isaac import kit, modal_runner, modal_worker, smoke
-from aha3d.isaac.runner import _paths_for_revision
+from aha3d.isaac.runner import _output_paths, _paths_for_revision
+
+_SCENE = b'#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World"\n{\n}\n'
+_EDITED_SCENE = _SCENE.replace(b'{\n}', b'{\n    double3 xformOp:translate = (2, 3, 4)\n}')
 
 
 class FakeNotFound(Exception):
@@ -32,11 +36,12 @@ class FakeModal:
         self.reads = []
         self.worker = SimpleNamespace(poll=lambda: None)
         self.render = self.render_artifacts
+        self.app_exception = None
         self.fs = SimpleNamespace(copy_from_local=self.copy_from_local, write_text=self.write_text,
                                   read_bytes=self.read_bytes)
         self.box = SimpleNamespace(filesystem=self.fs, exec=self.exec, terminate=self.terminate)
         self.sdk = SimpleNamespace(
-            __version__="1.7.0", App=lambda name: SimpleNamespace(run=self.app),
+            __version__="1.7.0", App=Mock(return_value=SimpleNamespace(run=self.app)),
             Image=SimpleNamespace(from_registry=Mock(return_value="projected image")),
             Sandbox=SimpleNamespace(create=Mock(return_value=self.box)),
             exception=SimpleNamespace(SandboxFilesystemNotFoundError=FakeNotFound,
@@ -48,6 +53,9 @@ class FakeModal:
         self.events.append("app entered")
         try:
             yield "ephemeral app"
+        except BaseException as exc:
+            self.app_exception = exc
+            raise
         finally:
             self.events.append("app exited")
 
@@ -68,14 +76,22 @@ class FakeModal:
             raise FakeNotFound(remote)
         return self.files[remote]
 
-    def exec(self, *args):
-        if args[0] == "mv":
-            pending, ready = args[1:]
+    def exec(self, *args, **kwargs):
+        if args[0] == "chmod":
+            assert args == ("chmod", "-R", "u=rwX,go=rX", "/tmp/aha3d-isaac-src")
+            assert len(self.uploads) == 5
+            self.source_modes_set = True
+            return SimpleNamespace(wait=lambda: 0)
+        if args[:2] == ("/bin/sh", "-ec"):
+            assert args[2:4] == ('chown -- isaac-sim "$1"; chmod 0600 -- "$1"; exec mv -- "$1" "$2"', "sh")
+            pending, ready = args[4:]
             self.jobs.append(json.loads(self.files.pop(pending)))
             assert ready == f"/tmp/aha3d-request-{len(self.jobs)}.json"
             self.render(self.jobs[-1], f"/tmp/aha3d-results/{len(self.jobs)}")
             return SimpleNamespace(wait=lambda: 0)
+        assert self.source_modes_set
         self.launch = args
+        self.launch_kwargs = kwargs
         return self.worker
 
     def render_artifacts(self, job, directory):
@@ -85,15 +101,20 @@ class FakeModal:
             "renders": [{"slot": view["slot"], "path": f"{directory}/view_{view['slot']}.png"}
                         for view in request["views"]],
         }
-        self.files[receipt["scene"]] = b"#usda 1.0\n"
-        for render in receipt["renders"]:
-            self.files[render["path"]] = b"\x89PNG\r\n\x1a\n"
+        self.files[receipt["scene"]] = _SCENE
+        paths = _output_paths(receipt)
+        for view, render in zip(request["views"], receipt["renders"], strict=True):
+            output = io.BytesIO()
+            Image.new("RGB", (view["width"], view["height"]), "blue").save(output, format="PNG")
+            self.files[render["path"]] = output.getvalue()
         if job is None:
             edited = f"{directory}/scene_edited.usda"
             receipt.update(status="ok", edited_scene=edited, reprojection_errors_px={
                 str(view["slot"]): {"red": 0.1, "blue": 0.25} for view in request["views"]
             })
-            self.files[edited] = self.files[receipt["scene"]]
+            self.files[edited] = _EDITED_SCENE
+            paths.append(Path(edited))
+        receipt["artifact_bytes"] = {path.name: len(self.files[str(path)]) for path in paths}
         self.files[f"{directory}/kit_receipt.json"] = json.dumps(receipt).encode()
 
 
@@ -137,22 +158,29 @@ def test_modal_reuses_one_sandbox_and_uploads_only_worker_and_structured_data(fa
             directory = tmp_path / f"host revision {i}"
             directory.mkdir()
             assert renderer.evaluate(request, directory) == _paths_for_revision(request, directory)
-            assert (directory / "scene.usda").read_bytes() == b"#usda 1.0\n"
+            assert (directory / "scene.usda").read_bytes() == _SCENE
+            with Image.open(directory / "view_7.png") as render:
+                assert render.size == (320, 224)
+                render.load()
             assert {path.name for path in directory.iterdir()} == {"scene.usda", "view_7.png", "view_2.png"}
             assert fake.jobs[-1] == request
         fake.sdk.Sandbox.create.assert_called_once_with(
             "sleep", "infinity", app="ephemeral app", image="projected image", gpu="L40S",
             timeout=180, cpu=8, memory=32768, workdir="/isaac-sim", env={"ACCEPT_EULA": "Y"},
+            block_network=True, include_oidc_identity_token=False,
         )
+    fake.sdk.App.assert_called_once_with("aha3d-isaac", include_source=False)
     fake.sdk.Image.from_registry.assert_called_once_with(
-        "nvcr.io/nvidia/isaac-sim:6.2.0", setup_dockerfile_commands=["ENTRYPOINT []"],
+        "nvcr.io/nvidia/isaac-sim:6.2.0", setup_dockerfile_commands=[
+            "ENTRYPOINT []", "ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics",
+        ],
     )
     assert fake.events == ["app entered", "sandbox terminated", "app exited"]
     assert set(fake.uploads) == {f"/tmp/aha3d-isaac-src/aha3d/isaac/{name}.py"
                                 for name in ("kit", "modal_worker", "runner", "scene", "smoke")}
-    assert fake.launch[:9] == ("runuser", "-u", "isaac-sim", "--", "env", "PYTHONPATH=/tmp/aha3d-isaac-src",
-                               "PYTHONSAFEPATH=1", "PYTHONNOUSERSITE=1", "/bin/sh")
+    assert fake.launch[:4] == ("runuser", "-u", "isaac-sim", "--")
     assert "./python.sh -u -m aha3d.isaac.modal_worker" in fake.launch[-1]
+    assert fake.launch_kwargs == {"workdir": "/isaac-sim"}
 
 
 def test_projected_worker_imports_under_python_sh_without_host_path(fake, tmp_path):
@@ -165,8 +193,11 @@ def test_projected_worker_imports_under_python_sh_without_host_path(fake, tmp_pa
     image = tmp_path / "isaac-sim"
     image.mkdir()
     (image / "isaacsim.py").write_text("""
+import os
+
 def SimulationApp(config):
     assert config == {'headless': True, 'multi_gpu': False, 'active_gpu': 0, 'enable_crashreporter': False}
+    assert __debug__ and 'PRIVACY_CONSENT' not in os.environ and 'PRIVACY_USERID' not in os.environ
     print('projected Kit worker reached SimulationApp', flush=True)
     raise SystemExit(37)
 """)
@@ -178,7 +209,9 @@ def SimulationApp(config):
               .replace("/tmp/aha3d-kit.log", shlex.quote(str(tmp_path / "kit-launch.log")))
               for arg in fake.launch[4:]]
     # Exercise the actual fixed command after runuser without switching user on the test host.
-    result = subprocess.run(launch, cwd=image, env=dict(os.environ, PYTHONPATH="/not/the/projection"), check=False)
+    env = dict(os.environ, PYTHONPATH="/not/the/projection", PYTHONOPTIMIZE="1",
+               PRIVACY_CONSENT="inherited", PRIVACY_USERID="inherited")
+    result = subprocess.run(launch, cwd=image, env=env, check=False)
     assert result.returncode == 37
     assert (tmp_path / "kit-launch.log").read_text() == "projected Kit worker reached SimulationApp\n"
 
@@ -212,6 +245,7 @@ def test_modal_smoke_downloads_local_artifacts_and_marker_errors(fake, tmp_path)
                           edited_scene=str(tmp_path / "scene_edited.usda"),
                           reprojection_errors_px={"7": {"red": 0.1, "blue": 0.25}, "2": {"red": 0.1, "blue": 0.25}})
     assert {path.name for path in tmp_path.iterdir()} == {"scene.usda", "scene_edited.usda", "view_7.png", "view_2.png"}
+    assert (tmp_path / "scene_edited.usda").read_bytes() == _EDITED_SCENE
     json.dumps(result, allow_nan=False)
 
 
@@ -236,7 +270,8 @@ def test_modal_rejects_bad_outputs_and_does_not_follow_receipt_paths(fake, tmp_p
         elif failure == "missing":
             del fake.files[f"{directory}/view_2.png"]
         else:
-            fake.files[f"{directory}/view_2.png"] = b"not PNG"
+            path = f"{directory}/view_2.png"
+            fake.files[path] = b"X" + fake.files[path][1:]
 
     fake.render = render
     with modal_runner.ModalRenderer(minutes=1) as renderer:
@@ -252,6 +287,70 @@ def test_modal_rejects_bad_outputs_and_does_not_follow_receipt_paths(fake, tmp_p
     if failure == "worker":
         assert (tmp_path / "kit.log").read_bytes() == b"Kit failed on startup"
     assert fake.events[-2:] == ["sandbox terminated", "app exited"]
+
+
+@pytest.mark.parametrize("artifact", ["scene.usda", "view_7.png", "view_2.png", "scene_edited.usda"])
+def test_modal_rejects_truncated_transfer_even_with_valid_header(fake, tmp_path, artifact):
+    def render(job, directory):
+        fake.render_artifacts(job, directory)
+        path = f"{directory}/{artifact}"
+        fake.files[path] = fake.files[path][:len(fake.files[path]) // 2]
+
+    fake.render = render
+    with modal_runner.ModalRenderer(minutes=1) as renderer:
+        with pytest.raises(RuntimeError, match=rf"Incomplete Modal Isaac artifact transfer: {artifact}"):
+            if artifact == "scene_edited.usda":
+                renderer.smoke(tmp_path)
+            else:
+                renderer.evaluate(smoke.smoke_request(), tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("sizes", [None, {"scene.usda": 20}, {"scene.usda": True, "view_7.png": 1, "view_2.png": 1}])
+def test_modal_rejects_missing_or_invalid_artifact_byte_counts(fake, tmp_path, sizes):
+    def render(job, directory):
+        fake.render_artifacts(job, directory)
+        path = f"{directory}/kit_receipt.json"
+        receipt = json.loads(fake.files[path])
+        del receipt["artifact_bytes"]
+        if sizes is not None:
+            receipt["artifact_bytes"] = sizes
+        fake.files[path] = json.dumps(receipt).encode()
+
+    fake.render = render
+    with modal_runner.ModalRenderer(minutes=1) as renderer:
+        with pytest.raises(RuntimeError, match="valid artifact byte counts"):
+            renderer.evaluate(smoke.smoke_request(), tmp_path)
+    assert not list(tmp_path.iterdir())
+    assert not any(path.endswith((".usda", ".png")) for path in fake.reads)
+
+
+def test_modal_worker_exit_without_kit_log_uses_safe_fallback(fake, tmp_path):
+    fake.render = lambda *_: None
+    fake.worker.poll = lambda: 5
+    read_bytes = fake.fs.read_bytes
+
+    def read(remote):
+        if remote == modal_worker._LOG:
+            raise RuntimeError("credential in raw SDK exception")
+        return read_bytes(remote)
+
+    fake.fs.read_bytes = read
+    with modal_runner.ModalRenderer(minutes=1) as renderer:
+        with pytest.raises(RuntimeError, match="exited with status 5.*No Kit log was available") as exc:
+            renderer.evaluate(smoke.smoke_request(), tmp_path)
+    assert "credential" not in str(exc.value)
+    assert not list(tmp_path.iterdir())
+
+
+def test_modal_app_exit_does_not_report_host_or_cleanup_errors(fake, tmp_path):
+    fake.box.terminate = Mock(side_effect=RuntimeError("private SDK detail"))
+    with pytest.raises(ValueError, match="private host detail"), modal_runner.ModalRenderer(minutes=1) as renderer:
+        renderer.evaluate(smoke.smoke_request(), tmp_path)
+        raise ValueError("private host detail")
+    fake.box.terminate.assert_called_once_with(wait=True)
+    assert fake.events[-1] == "app exited"
+    assert fake.app_exception is None
 
 
 @pytest.mark.parametrize("failure", [RuntimeError("raw SDK detail"), KeyboardInterrupt()])
@@ -336,8 +435,10 @@ def test_kit_worker_serves_multiple_jobs_and_runs_actual_smoke_checks(tmp_path, 
         assert receipt["revision"] == revision
         stage = Usd.Stage.Open(receipt["scene"])
         assert [p.GetName() for p in stage.GetPrimAtPath("/World/Objects").GetChildren()] == [marker]
+        assert receipt["artifact_bytes"] == {path.name: path.stat().st_size for path in _output_paths(receipt)}
     receipt = json.loads((results / "3" / "kit_receipt.json").read_text())
     assert receipt["status"] == "ok"
-    assert Path(receipt["edited_scene"]).is_file()
+    paths = [*_output_paths(receipt), Path(receipt["edited_scene"])]
+    assert receipt["artifact_bytes"] == {path.name: path.stat().st_size for path in paths}
     assert all(0 <= error < 1 for row in receipt["reprojection_errors_px"].values() for error in row.values())
     assert not list(results.glob("*/receipt.pending"))

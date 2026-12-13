@@ -7,6 +7,7 @@ from itertools import count
 from pathlib import Path, PurePosixPath
 
 from .kit import evaluate_in_kit, start_app
+from .runner import _output_paths
 from .smoke import run_smoke
 
 _REQUEST = "/tmp/aha3d-request-{}.json"
@@ -27,7 +28,11 @@ def _serve(app):
         directory.mkdir()
         receipt = (run_smoke(app, directory) if request is None
                    else evaluate_in_kit(app, request, directory))
-        # The host must not see the receipt until every artifact and check is complete.
+        # Capture final lengths so the host can reject incomplete downloads.
+        paths = _output_paths(receipt)
+        if request is None:
+            paths.append(Path(receipt["edited_scene"]))
+        receipt["artifact_bytes"] = {path.name: path.stat().st_size for path in paths}
         pending = directory / "receipt.pending"
         pending.write_text(json.dumps(receipt, allow_nan=False), encoding="utf-8")
         pending.rename(directory / _RECEIPT)
