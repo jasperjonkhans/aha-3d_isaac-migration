@@ -1,5 +1,6 @@
 """CPU-only coverage of the public Isaac CLI, including real input normalization."""
 import json
+import os
 from pathlib import Path
 import sys
 from types import ModuleType
@@ -242,7 +243,8 @@ def test_prep_dispatch_and_preview_do_not_require_isaac(project, capsys, monkeyp
     plan = json.loads(capsys.readouterr().out)
     assert plan['gpu'] == 2
     assert plan['command'] == [
-        sys.executable, str(script), '--image', str(root / 'rgb/3.png'), '--upstream', str(root / 'pi3x'),
+        os.path.abspath(sys.executable), str(script), '--image', str(root / 'rgb/3.png'),
+        '--upstream', str(root / 'pi3x'),
         '--checkpoint', str(root / 'weights.pt'), '--output', str(root / 'bundle'), '--num-frames', '32',
         '--pixel-limit', '255000', '--confidence', '0.5',
     ]
