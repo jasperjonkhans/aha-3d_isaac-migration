@@ -1,4 +1,11 @@
-"""Unified CLI for AHA-3D scene reconstruction."""
+"""Native Isaac reconstruction CLI and standalone Pi3X input preparation.
+
+``run`` passes validated positional Inputs, an output directory, resolved model
+options, one GPU, the Isaac executable and an optional reference NPZ to the
+controller. The controller owns revisions and returns the selected USD and its
+evidence; the CLI prints that result as JSON and treats only status ``ok`` as
+success. Pi3X source-frame extraction is the only CLI-owned output of ``run``.
+"""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +17,7 @@ import sys
 
 from . import oss_config as cfg
 from . import runtime as rt_helpers
+from .io import file_matches, read
 
 IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff'})
 
@@ -44,63 +52,42 @@ def _cmd_init(args, root: Path) -> int:
             print('Aborted.')
             return 1
 
-    detected = cfg.detect_runtime(root)
-    tools = cfg.probe_tools()
-
-    python_bin = args.python if args.python is not None else detected['python']
-    blender_bin = args.blender if args.blender is not None else (detected['blender'] or 'blender')
+    detected = cfg.detect_runtime()
+    isaac_python = args.isaac_python or detected['isaac_python']
     gpu = args.gpu if args.gpu is not None else detected['gpu']
-    threads = args.threads if args.threads is not None else detected['threads']
-
-    pi3x_python = args.pi3x_python or (detected.get('pi3x') or {}).get('python')
-    pi3x_repo = args.pi3x_repo or (detected.get('pi3x') or {}).get('repo')
-    pi3x_ckpt = args.pi3x_checkpoint or (detected.get('pi3x') or {}).get('checkpoint')
-
-    sam3_python = args.sam3_python or (detected.get('sam3') or {}).get('python')
-    sam3_ckpt = args.sam3_checkpoint or (detected.get('sam3') or {}).get('checkpoint')
+    pi3x = {key: getattr(args, f'pi3x_{key}') or detected['pi3x'][key]
+            for key in ('python', 'repo', 'checkpoint')}
+    python_bin = args.python
 
     if not args.non_interactive:
         print('AHA-3D runtime setup')
-        print(f'  Detected GPUs : {tools["gpus"] or ["none (defaulting to 0)"]}')
-        print(f'  Detected codex: {tools["codex"] or "not found on PATH"}')
-        print(f'  Detected node : {tools["node"] or "not found on PATH"}')
-        python_bin = _prompt('Python executable', python_bin)
-        blender_bin = _prompt('Blender executable', blender_bin)
-        gpu_str = _prompt('CUDA GPU index', str(gpu))
-        gpu = int(gpu_str)
-        threads_str = _prompt('CPU threads (blank for all cores)', '' if threads is None else str(threads))
-        threads = int(threads_str) if threads_str else None
-        pi3x_python = _prompt('Optional Pi3X Python (blank to skip)', pi3x_python or '') or None
-        if pi3x_python:
-            pi3x_repo = _prompt('Pi3X repo directory', pi3x_repo or '') or None
-            pi3x_ckpt = _prompt('Pi3X checkpoint path (required for prep)', pi3x_ckpt or '') or None
-        sam3_python = _prompt('SAM3 Python (used for object measurement, shell patches, and window panes)', sam3_python or '') or None
-        if sam3_python:
-            sam3_ckpt = _prompt('SAM3 checkpoint path', sam3_ckpt or '') or None
+        isaac_python = _prompt('Isaac Sim 6.2 python.sh or environment Python', isaac_python)
+        gpu = int(_prompt('NVIDIA GPU index', str(gpu)))
+        if _prompt('Configure optional Pi3X prep? (y/N)', 'y' if any(pi3x.values()) else 'N').lower() in ('y', 'yes'):
+            python_bin = _prompt('Host Python for prep if Pi3X Python is unset', python_bin or detected['python'])
+            pi3x = {
+                'python': _prompt('Pi3X Python (blank to use host Python)', pi3x['python']),
+                'repo': _prompt('Pi3X repo directory', pi3x['repo']),
+                'checkpoint': _prompt('Pi3X checkpoint path', pi3x['checkpoint']),
+            }
+        else:
+            pi3x = {}
 
-    profile: dict = {
-        'schema_version': cfg.SCHEMA_VERSION,
-        'python': python_bin,
-        'blender': blender_bin,
-        'gpu': gpu,
-        'threads': threads,
-    }
-    if pi3x_python or pi3x_repo or pi3x_ckpt:
-        pi3x_block: dict = {
-            'python': pi3x_python or python_bin,
-            'repo': pi3x_repo or '',
-        }
-        if pi3x_ckpt:
-            pi3x_block['checkpoint'] = pi3x_ckpt
-        profile['pi3x'] = pi3x_block
-    if sam3_python or sam3_ckpt:
-        profile['sam3'] = {
-            'python': sam3_python or '',
-            'checkpoint': sam3_ckpt or '',
-        }
+    if not isaac_python.strip():
+        raise ValueError('Provide an Isaac Sim executable path or set ISAAC_PYTHON')
+    if gpu < 0:
+        raise ValueError('--gpu must be a nonnegative GPU index')
+    profile = {'schema_version': cfg.SCHEMA_VERSION, 'isaac_python': isaac_python, 'gpu': gpu}
+    if python_bin:
+        profile['python'] = python_bin
+    prep_paths = {key: value for key, value in pi3x.items() if value}
+    if prep_paths:
+        profile['pi3x'] = prep_paths
 
     cfg.save_json(out_path, profile)
     print(f'Wrote runtime profile: {out_path}')
+    if isaac_python == '${ISAAC_PYTHON}':
+        print('Set ISAAC_PYTHON or edit runtime.isaac_python before running reconstruction.')
 
     if run_path is not None:
         try:
@@ -126,94 +113,41 @@ def _cmd_check_config(args, root: Path) -> int:
         return 1
 
     errors: list[str] = []
-    warnings: list[str] = []
     rows: list[tuple[str, str]] = []
-
-    run_cfg = None
     runtime_spec = args.runtime
 
     if args.config:
-        run_path = Path(args.config)
-        if not run_path.is_absolute():
-            run_path = (Path.cwd() / run_path).resolve()
+        run_path = args.config.resolve()
         rows.append(('Run config', str(run_path)))
-        if not run_path.is_file():
-            errors.append(f'Run config not found: {run_path}')
+        try:
+            run_cfg, run_errors = cfg.validate_run_config(read(run_path), root, check_exists=True)
+        except (OSError, ValueError) as exc:
+            errors.append(f'Failed to read run config: {exc}')
         else:
-            try:
-                raw_run = cfg.read(run_path)
-            except (OSError, json.JSONDecodeError) as exc:
-                errors.append(f'Failed to read run config: {exc}')
-            else:
-                run_cfg, r_errs, r_warns = cfg.validate_run_config(raw_run, root, check_exists=True)
-                errors.extend(r_errs)
-                warnings.extend(r_warns)
-                if runtime_spec is None:
-                    runtime_spec = run_cfg.get('runtime')
-                rows.append(('Scene name', str(run_cfg.get('name'))))
-                rows.append(('Output dir', str(run_cfg.get('out'))))
-                geom = run_cfg.get('geometry', {})
-                app = run_cfg.get('appearance', {})
-                exp = run_cfg.get('export_browser', {})
-                shell = geom.get('shell_stage')
-                shell_state = 'on' if isinstance(shell, dict) and shell.get('enabled') else 'off'
-                shell_model = (shell.get('model') or cfg.DEFAULT_SHELL_MODEL) if shell_state == 'on' else None
-                shell_info = f'shell={shell_state}(optional)' + (f' shell_model={shell_model}' if shell_model else '')
-                rows.append((
-                    'Geometry',
-                    f'enabled={geom.get("enabled")} mode={geom.get("coverage_mode")} '
-                    f'objects={geom.get("object_coverage", cfg.DEFAULT_OBJECT_COVERAGE)} '
-                    f'{shell_info} rounds={geom.get("max_refinement_rounds")} '
-                    f'model={geom.get("model") or cfg.DEFAULT_GEOMETRY_MODEL}',
-                ))
-                rows.append((
-                    'Appearance',
-                    f'enabled={app.get("enabled")} '
-                    f'model={app.get("model") or cfg.DEFAULT_APPEARANCE_MODEL}',
-                ))
-                rows.append(('Browser export', f'enabled={exp.get("enabled")} bake_lighting={exp.get("bake_lighting")}'))
+            errors.extend(run_errors)
+            if runtime_spec is None:
+                runtime_spec = run_cfg.get('runtime')
+            if run_cfg:
+                geom, app = run_cfg['geometry'], run_cfg['appearance']
+                rows += [
+                    ('Scene name', str(run_cfg['name'])),
+                    ('Output dir', str(run_cfg['out'])),
+                    ('Geometry', f'mode={geom["coverage_mode"]} objects={geom["object_coverage"]} '
+                                 f'rounds={geom["max_refinement_rounds"]} model={geom["model"]}'),
+                    ('Appearance', f'enabled={app["enabled"]} mode={app["mode"]} model={app["model"]}'),
+                ]
 
     rt_path = cfg.resolve_runtime_path(root, runtime_spec)
     rows.append(('Runtime config', str(rt_path)))
-    runtime_cfg = None
-    if not rt_path.is_file():
-        errors.append(f'Runtime config not found: {rt_path} (run `aha3d init` to create it)')
+    try:
+        runtime_cfg = cfg.load_runtime(runtime_spec, root, check_exists=True)
+    except (OSError, ValueError) as exc:
+        errors.append(str(exc))
     else:
-        try:
-            raw_rt = cfg.read(rt_path)
-        except (OSError, json.JSONDecodeError) as exc:
-            errors.append(f'Failed to read runtime config: {exc}')
-        else:
-            runtime_cfg, rt_errs, rt_warns = cfg.validate_runtime(raw_rt, root, check_exists=True)
-            errors.extend(rt_errs)
-            warnings.extend(rt_warns)
-            rows.append(('Python', str(runtime_cfg.get('python', '<missing>'))))
-            rows.append(('Blender', str(runtime_cfg.get('blender', '<missing>'))))
-            rows.append(('GPU / Threads', f'gpu={runtime_cfg.get("gpu")} threads={runtime_cfg.get("threads") or "auto"}'))
-            if runtime_cfg.get('pi3x'):
-                rows.append(('Pi3X', str(runtime_cfg['pi3x'].get('python'))))
-            if runtime_cfg.get('sam3'):
-                rows.append(('SAM3', str(runtime_cfg['sam3'].get('python'))))
+        rows += [('Isaac Python', runtime_cfg['isaac_python']), ('GPU', str(runtime_cfg['gpu']))]
 
-    if run_cfg and runtime_cfg:
-        geom = run_cfg.get('geometry', {})
-        app = run_cfg.get('appearance', {})
-        shell = geom.get('shell_stage')
-        inp = run_cfg.get('input', {})
-        if not runtime_cfg.get('sam3'):
-            if app.get('enabled') or (geom.get('enabled') and (shell or {}).get('enabled')):
-                errors.append('runtime.sam3 is required for shell patches and appearance window glazing')
-            elif geom.get('enabled'):
-                warnings.append('Configure runtime.sam3 for geometry object measurement and masks')
-        if geom.get('enabled') and isinstance(shell, dict) and shell.get('enabled') and not (inp.get('reference') or inp.get('pi3x')):
-            errors.append('geometry.shell_stage.enabled=true requires input.reference or input.pi3x')
-
-    print('AHA-3D Configuration Check')
+    print('AHA-3D Configuration Check (Isaac Sim)')
     _print_table(rows)
-    if warnings:
-        print('\nWarnings:')
-        for item in warnings:
-            print(f'  [WARN] {item}')
     if errors:
         print('\nErrors:')
         for item in errors:
@@ -224,7 +158,7 @@ def _cmd_check_config(args, root: Path) -> int:
 
 
 def _cmd_prep(args, root: Path) -> int:
-    runtime_cfg = cfg.load_runtime(args.runtime, root, check_exists=not args.dry_run)
+    runtime_cfg = cfg.load_runtime(args.runtime, root, check_exists=not args.dry_run, for_prep=True)
     pi3x = runtime_cfg.get('pi3x') or {}
     python_bin = pi3x.get('python') or runtime_cfg['python']
 
@@ -262,7 +196,7 @@ def _cmd_prep(args, root: Path) -> int:
     if args.frame_indices:
         cmd += ['--frame-indices', str(Path(args.frame_indices).resolve())]
 
-    gpu = rt_helpers.gpu_choices(runtime_cfg)[0]
+    gpu = runtime_cfg['gpu']
     if args.dry_run:
         print(json.dumps({'command': cmd, 'gpu': gpu}, indent=2))
         return 0
@@ -273,147 +207,79 @@ def _cmd_prep(args, root: Path) -> int:
     return 0
 
 
-def _export_browser(
-    scene: Path,
-    out_dir: Path,
-    runtime_cfg: dict,
-    root: Path,
-    *,
-    bake_lighting: bool = False,
-    bake_indirect: bool = False,
-    no_albedo_bake: bool = False,
-    static: bool = False,
-    serve: Path | None = None,
-    dry_run: bool = False,
-) -> int:
-    script = root / 'tools/roomkit_browser/demo.py'
-    if not script.is_file():
-        raise ValueError(f'Missing browser export script: {script}')
-    cmd = [
-        runtime_cfg['python'], str(script),
-        '--source', str(Path(scene).resolve()),
-        '--out', str(Path(out_dir).resolve()),
-        '--blender', runtime_cfg['blender'],
-    ]
-    if bake_lighting:
-        cmd.append('--bake-lighting')
-    if bake_indirect:
-        cmd.append('--bake-indirect')
-    if no_albedo_bake:
-        cmd.append('--no-albedo-bake')
-    if static:
-        cmd.append('--static')
-    if serve:
-        cmd += ['--serve', str(Path(serve).resolve())]
-    if dry_run:
-        print(json.dumps({'command': cmd}, indent=2))
-        return 0
-    devices = rt_helpers.gpu_choices(runtime_cfg)
-    env = dict(os.environ, **rt_helpers.gpu_env(devices[0] if devices else None))
-    subprocess.run(cmd, cwd=root, env=env, check=True)
-    return 0
+def _load_inputs(paths: dict, out: Path):
+    """Normalize source observations with the established frame/camera slot ordering."""
+    from .video_input.fixed_inputs import Inputs
 
+    if paths.get('frames'):
+        manifest = Path(paths['frames'])
+        if manifest.is_dir():
+            manifest /= 'manifest.json'
+        return Inputs(manifest, paths['cameras'])
 
-def _cmd_export_browser(args, root: Path) -> int:
-    if args.runtime or cfg.resolve_runtime_path(root, None).is_file():
-        runtime_cfg = cfg.load_runtime(args.runtime, root, check_exists=not args.dry_run)
-    else:
-        detected = cfg.detect_runtime(root)
-        runtime_cfg, errs, _ = cfg.validate_runtime(detected, root, check_exists=not args.dry_run)
-        if errs:
-            raise ValueError('Cannot resolve runtime for browser export:\n  - ' + '\n  - '.join(errs))
-    if not args.dry_run:
-        runtime_cfg, _ = cfg.resolve_devices(runtime_cfg)
-    return _export_browser(
-        args.scene,
-        args.out,
-        runtime_cfg,
-        root,
-        bake_lighting=args.bake_lighting,
-        bake_indirect=args.bake_indirect,
-        no_albedo_bake=args.no_albedo_bake,
-        static=args.static,
-        serve=args.serve,
-        dry_run=args.dry_run,
-    )
+    from .video_input import frames
+
+    meta, source = cfg.prepared_source(paths)
+    manifest = out / 'source_frames/manifest.json'
+    if not manifest.is_file():
+        frames.extract(Path(paths['pi3x']) / 'inputs.json', manifest.parent)
+    data = Inputs(manifest, paths['cameras'])
+    if (Path(data.manifest['source']).resolve() != source
+            or not file_matches(source, meta.get('source_file'))
+            or not file_matches(source, data.manifest.get('source_file'))
+            or [frame['source_frame'] for frame in data.frames] != meta['frame_indices']):
+        raise ValueError('Prepared Pi3X/video frame identity changed')
+    return data
 
 
 def _cmd_run(args, root: Path) -> int:
-    run_cfg = cfg.load_run_config(args.config, root, check_exists=False)
-    runtime_spec = args.runtime if args.runtime is not None else run_cfg.get('runtime')
-    runtime_cfg = cfg.load_runtime(runtime_spec, root, check_exists=not args.dry_run)
-    runtime_cfg, note = cfg.resolve_devices(runtime_cfg, args.gpus)
-    if note:
-        print(f'[INFO] {note}', file=sys.stderr)
+    run = cfg.load_run_config(args.config, root, check_exists=not args.dry_run)
+    runtime_spec = args.runtime if args.runtime is not None else run['runtime']
+    runtime = cfg.load_runtime(runtime_spec, root, check_exists=not args.dry_run)
 
-    stage = args.stage or cfg.default_stage(run_cfg)
-    out_dir = Path(args.out).resolve() if args.out else Path(run_cfg['out']).resolve()
-
-    pipeline_cfg = cfg.compile_pipeline_config(
-        dict(run_cfg, out=str(out_dir)),
-        runtime_cfg,
-        root,
-        model_override=args.model,
-        rounds_override=args.rounds,
-        coverage_mode_override=args.coverage_mode,
-        object_coverage_override=args.object_coverage,
-        appearance_mode_override=args.appearance_mode,
-    )
-
-    geom_compiled = pipeline_cfg.get('geometry', {})
-    if stage in ('geometry', 'all') and geom_compiled.get('coverage_mode') == 'parallel':
-        print(f'[WARN] {cfg.parallel_mode_warning(geom_compiled.get("model"))}', file=sys.stderr)
-
-    export_cfg = dict(run_cfg.get('export_browser', {}))
-    if args.export_browser:
-        export_cfg['enabled'] = True
-    if export_cfg.get('enabled') and not export_cfg.get('out'):
-        export_cfg['out'] = str(out_dir / 'browser_demo')
+    out = Path(args.out or run['out']).resolve()
+    bundle = run['input'].get('pi3x')
+    if bundle and out.is_relative_to(Path(bundle).resolve()):
+        raise ValueError('Choose an output directory outside the prepared Pi3X bundle')
+    gpu = args.gpus if args.gpus is not None else runtime['gpu']
+    if gpu < 0:
+        raise ValueError('--gpus must be a nonnegative GPU index')
+    geometry, appearance = run['geometry'], run['appearance']
+    if args.model is not None:
+        model = args.model.strip()
+        if not model:
+            raise ValueError('--model must be a nonempty model ID')
+        geometry['model'] = appearance['model'] = model
+    if args.rounds is not None:
+        if args.rounds < 0:
+            raise ValueError('--rounds must be a nonnegative integer')
+        geometry['max_refinement_rounds'] = args.rounds
+    if args.object_coverage is not None:
+        geometry['object_coverage'] = args.object_coverage
+    if args.stage is not None:
+        appearance['enabled'] = args.stage == 'all'
 
     if args.dry_run:
         print(json.dumps({
-            'stage': stage,
-            'out': str(out_dir),
-            'export_browser': export_cfg,
-            'pipeline_config': pipeline_cfg,
+            'backend': 'isaac', 'out': str(out), 'isaac_python': runtime['isaac_python'], 'gpu': gpu,
+            'input': run['input'], 'geometry': geometry, 'appearance': appearance,
         }, indent=2))
         return 0
 
-    from .video_input.fixed_pipeline import run as run_video
+    from .isaac.controller import reconstruct
 
-    result = run_video(pipeline_cfg, out_dir, root, stage=stage)
-    if result.get('status'):
-        # The stage stopped before producing a usable geometry handoff.
-        print(json.dumps(result, indent=2))
-        return 1
-
-    if export_cfg.get('enabled'):
-        final_scene = (
-            (result.get('appearance') or {}).get('scene')
-            or (result.get('geometry') or {}).get('scene')
-        )
-        if not final_scene:
-            raise ValueError('Browser export requested, but no output scene was produced')
-        _export_browser(
-            Path(final_scene),
-            Path(export_cfg['out']),
-            runtime_cfg,
-            root,
-            bake_lighting=bool(export_cfg.get('bake_lighting', False)),
-            bake_indirect=bool(export_cfg.get('bake_indirect', False)),
-            no_albedo_bake=bool(export_cfg.get('no_albedo_bake', False)),
-            static=bool(export_cfg.get('static', False)),
-        )
-        result['browser_demo'] = str(Path(export_cfg['out']) / 'demo.html')
-
+    inputs = _load_inputs(run['input'], out)
+    reference = run['input'].get('reference')
+    result = reconstruct(inputs, out, isaac_python=runtime['isaac_python'], gpu=gpu, geometry=geometry,
+                         appearance=appearance, reference=Path(reference) if reference else None)
     print(json.dumps(result, indent=2))
-    return 0
+    return 0 if result.get('status') == 'ok' else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='aha3d',
-        description='AHA-3D: editable indoor 3D scene reconstruction CLI',
+        description='AHA-3D: editable indoor USD scene reconstruction in Isaac Sim',
     )
     parser.add_argument(
         '--root', type=Path, default=_default_root(),
@@ -425,20 +291,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = subs.add_parser('init', help='Create a machine-local runtime profile (and optional starter run.json)')
     p_init.add_argument('--out', default=cfg.DEFAULT_RUNTIME_REL, help='Output path for runtime JSON')
     p_init.add_argument('--non-interactive', action='store_true', help='Write from flags and auto-detected defaults without prompting')
-    p_init.add_argument('--python', default=None, help='Python executable path')
-    p_init.add_argument('--blender', default=None, help='Blender executable path')
+    p_init.add_argument('--isaac-python', help='Isaac Sim 6.2 python.sh or Isaac environment Python ($ISAAC_PYTHON)')
+    p_init.add_argument('--python', help='Host Python for prep if Pi3X Python is unset')
     p_init.add_argument('--gpu', type=int, default=None, help='CUDA GPU index (default: auto-detected or 0)')
-    p_init.add_argument('--threads', type=int, default=None, help='CPU thread count (omit for all cores)')
     p_init.add_argument('--pi3x-python', default=None, help='Optional Pi3X Python executable')
     p_init.add_argument('--pi3x-repo', default=None, help='Optional Pi3X repository directory')
     p_init.add_argument('--pi3x-checkpoint', default=None, help='Pi3X checkpoint path (required for prep unless supplied with --checkpoint)')
-    p_init.add_argument('--sam3-python', default=None, help='SAM3 Python executable (object measurement, shell patches, window glazing)')
-    p_init.add_argument('--sam3-checkpoint', default=None, help='SAM3 checkpoint path')
     p_init.add_argument('--scaffold-run', default=None, help='Also write a starter run config JSON to this path')
     p_init.add_argument('--force', action='store_true', help='Overwrite existing config files')
 
     # check-config
-    p_check = subs.add_parser('check-config', help='Validate run and runtime configs and verify executables/paths')
+    p_check = subs.add_parser('check-config', help='Validate native reconstruction config, Isaac executable and input paths')
     p_check.add_argument('--config', type=Path, default=None, help='Path to run.json')
     p_check.add_argument('--runtime', default=None, help='Override runtime profile path or name')
 
@@ -458,48 +321,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument('--dry-run', action='store_true', help='Print resolved Pi3X command without running')
 
     # run
-    p_run = subs.add_parser('run', help='Run geometry and/or appearance reconstruction from a run.json config')
+    p_run = subs.add_parser('run', help='Reconstruct an editable USD scene in Isaac Sim from a run.json config')
     p_run.add_argument('--config', type=Path, required=True, help='Path to run.json')
     p_run.add_argument('--out', type=Path, default=None, help='Override output directory from run.json')
     p_run.add_argument('--runtime', default=None, help='Override runtime profile path or name')
-    p_run.add_argument('--gpus', default=None,
-                       help="GPUs of this run: one index (e.g. 2), a comma list (1,3) or 'cpu'; default the runtime "
-                            "profile's gpus, else its single gpu. Without a usable GPU the run uses the CPU.")
-    p_run.add_argument('--stage', choices=('geometry', 'appearance', 'all'), default=None, help='Override pipeline stage')
-    p_run.add_argument('--model', default=None, help='Override model ID for geometry/appearance')
-
-    def parse_appearance_mode(value: str) -> str:
-        deprecation = cfg.appearance_mode_deprecation(value)
-        if deprecation:
-            raise argparse.ArgumentTypeError(deprecation)
-        return value
-
-    p_run.add_argument('--appearance-mode', type=parse_appearance_mode, choices=cfg.APPEARANCE_MODES,
-                       help='Override appearance.mode')
-    p_run.add_argument('--rounds', type=int, default=None, help='Override geometry.max_refinement_rounds')
+    p_run.add_argument('--gpus', type=int, help='Single NVIDIA GPU index (default: runtime.gpu)')
+    p_run.add_argument('--stage', choices=('geometry', 'all'), help='Run geometry alone or with appearance')
+    p_run.add_argument('--model', help='Override model ID for geometry and appearance')
+    p_run.add_argument('--appearance-mode', choices=('full',), help='Native appearance supports full mode')
+    p_run.add_argument('--rounds', type=int, help='Override geometry.max_refinement_rounds')
+    p_run.add_argument('--coverage-mode', choices=(cfg.DEFAULT_COVERAGE_MODE,), help='Native geometry supports agent mode')
     p_run.add_argument(
-        '--coverage-mode', choices=cfg.COVERAGE_MODES, default=None,
-        help='Override geometry.coverage_mode (default: parallel; parallel workers can incur high API costs)',
+        '--object-coverage', choices=cfg.OBJECT_COVERAGE_LEVELS,
+        help='Override geometry.object_coverage (all visible objects [default] or main furniture)',
     )
-    p_run.add_argument(
-        '--object-coverage', choices=cfg.OBJECT_COVERAGE_LEVELS, default=None,
-        help='Override geometry.object_coverage (all: include all visible small objects [default]; main: major/obvious furniture only)',
-    )
-    p_run.add_argument('--export-browser', action='store_true', help='Export standalone browser demo after reconstruction')
-    p_run.add_argument('--dry-run', action='store_true', help='Print compiled pipeline config JSON and exit without running')
-
-    # export-browser
-    p_exp = subs.add_parser('export-browser', help='Convert a saved Blender scene into a standalone interactive browser demo')
-    p_exp.add_argument('--scene', type=Path, required=True, help='Input .blend scene file')
-    p_exp.add_argument('--out', type=Path, required=True, help='New output directory for browser demo')
-    p_exp.add_argument('--runtime', default=None, help='Runtime profile path or name')
-    p_exp.add_argument('--bake-lighting', action='store_true', help='Bake scene lighting into atlases with Cycles')
-    p_exp.add_argument('--bake-indirect', action='store_true', help='Bake indirect daylight GI with Cycles')
-    p_exp.add_argument('--no-albedo-bake', action='store_true', help='Skip albedo texture atlases')
-    p_exp.add_argument('--static', action='store_true', help='Static showroom mode (non-movable objects, no joints, full-scene indirect bake, no realtime shadow overlays on --bake-lighting)')
-    p_exp.add_argument('--pack-html', action='store_true', help='Emit packed standalone demo.html (default behavior)')
-    p_exp.add_argument('--serve', type=Path, default=None, help='Optional destination path to mirror validated demo.html')
-    p_exp.add_argument('--dry-run', action='store_true', help='Print resolved browser export command without running')
+    p_run.add_argument('--dry-run', action='store_true', help='Print resolved Isaac settings without starting reconstruction')
 
     return parser
 
@@ -513,7 +349,6 @@ def main(argv=None) -> int:
         'check-config': _cmd_check_config,
         'prep': _cmd_prep,
         'run': _cmd_run,
-        'export-browser': _cmd_export_browser,
     }
     try:
         return handlers[args.command](args, root)
