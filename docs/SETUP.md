@@ -105,8 +105,11 @@ prints the resolved settings without extracting frames. Neither verifies
 GPU availability, starts Kit, authenticates Codex or evaluates scene quality.
 
 **A live run sends selected room images, measurements and comparison sheets to
-the configured model.** Check data permissions, GPU costs and model usage before
-launching. The default run includes geometry and appearance.
+the configured model.** Codex may include the absolute paths of photo copies
+and comparison sheets in model requests. Choose an output path whose parent
+directories and folder names reveal no sensitive details. Check data permissions,
+GPU costs and model usage before launching. The default run includes geometry
+and appearance.
 
 ```bash
 aha3d run --config runs/my_room/run.json
@@ -127,7 +130,12 @@ python -m pytest -q tests
 The CLI integration test exercises both input formats with scripted model
 responses and synthetic RGB. The tests use real OpenUSD authoring, camera
 projection and reopening.
-CPU results cannot establish RTX alignment, live model behavior or room quality.
+
+In a one-off offline check outside the standard test suite, we used
+Isaac Sim 6.2 `SimulationApp` in headless mode to create, save, edit and reopen
+live Kit USD stages. We replayed multiple CLI revisions with synthetic inputs
+in a reduced CPU configuration that replaced Replicator/RTX capture with a
+test double. Live reconstruction still requires an RTX GPU.
 
 ## Synthetic Kit smoke
 

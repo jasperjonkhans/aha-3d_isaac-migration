@@ -11,9 +11,10 @@ at [`90ce269`](https://github.com/jasperjonkhans/aha-3d_isaac-migration/commit/9
 The native CLI uses Isaac Sim directly. The historical Blender tools operate
 outside this workflow.
 
-**Validation status.** CPU tests cover synthetic inputs, scripted model reviews
-and OpenUSD save/reopen. Live Kit/RTX rendering and a model-driven room
-reconstruction still need verification. See the [synthetic Kit smoke](docs/SETUP.md#synthetic-kit-smoke).
+**Validation status.** All 158 CPU tests passed on Python 3.11–3.14. A separate
+[offline Kit check](docs/SETUP.md#cpu-tests) verified live USD editing with
+synthetic captures. RTX rendering, Pi3X neural inference and reconstruction
+of a real room with a hosted model remain unverified.
 
 ## First reconstruction
 
@@ -21,8 +22,9 @@ Use a Linux machine with Python 3.11+, a licensed Isaac Sim 6.2 installation,
 a supported NVIDIA RTX GPU and an authenticated `codex` CLI. See
 [setup and verification](docs/SETUP.md) for separate host, Kit and optional
 Pi3X environments. **A live run uses GPU time and sends selected photos, camera
-data and comparison images to the configured model.** Check data permissions,
-model access and costs before running it.
+data and comparison images to the configured model.** Requests may include
+absolute paths to those images. Choose a non-sensitive output path and check
+data permissions, model access and costs before running.
 
 ### 1. Install the host CLI and create a profile
 

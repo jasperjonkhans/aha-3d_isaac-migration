@@ -23,7 +23,8 @@ to do the following.
   and choose a new output directory.
 - **Privacy and cost.** Live decisions send selected source photos, calibration,
   optional measurements and render comparisons to the configured model.
-  Keep credentials, inputs, logs and outputs private.
+  Choose a non-sensitive output path because model requests may include
+  absolute image paths. Keep credentials, inputs, logs and outputs private.
 
 When requesting a live run, specify the authorized stages and any cost
 limits. Ask for the selected USD path, evidence and any validation gaps.
