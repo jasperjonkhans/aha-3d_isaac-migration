@@ -1,6 +1,6 @@
 # Agent-guided setup
 
-Open the private checkout in a coding agent. Point it to the supplied
+Open your local checkout in a coding agent. Point it to the supplied
 `.agents/skills/aha3d-reconstruct/SKILL.md` and describe your input. For
 example, to stop before spending GPU time or sharing images, ask the agent
 to do the following.
@@ -24,7 +24,9 @@ to do the following.
 - **Privacy and cost.** Live decisions send selected source photos, calibration,
   optional measurements and render comparisons to the configured model.
   Choose a non-sensitive output path because model requests may include
-  absolute image paths. Keep credentials, inputs, logs and outputs private.
+  absolute image paths. Keep credentials, real captures, logs and run outputs
+  private. For public issues, reproduce the problem with synthetic data and
+  remove local paths from the error message.
 
 For Modal, preview and report the plan first. Each paid run, even a synthetic
 smoke or retry, needs explicit owner approval before adding `--live`. The

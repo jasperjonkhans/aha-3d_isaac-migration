@@ -196,8 +196,9 @@ media, Pi3X bundle, host paths, model transcripts or credentials are uploaded
 to the sandbox. Scene and camera records can still reveal details of the room.
 Separately, the configured model receives selected photos, calibration, optional
 measurements and render comparisons; model requests may include absolute image
-paths. Use non-sensitive path names and keep the checkout, inputs, logs and
-outputs private. Keep credentials out of the checkout, uploads and chat.
+paths. Use non-sensitive path names and keep real captures, logs, model
+transcripts and run outputs private. Keep credentials out of the checkout,
+uploads and chat.
 
 **Time and failure:** `--minutes` takes a whole number from 1 to 10 (default 10).
 It caps the lifetime of **one sandbox for the entire invocation**, not per
@@ -218,14 +219,23 @@ Any approved retry needs a fresh output directory.
 
 ### Modal verification
 
-Exactly one authorized synthetic live smoke ran on an L40S with Isaac Sim 6.2
-at early PR commit `9d0026d`; later changes were verified offline only.
-The sandbox cap was 600 seconds; the 456-second end-to-end wall time is not
-a billing measurement. Both downloaded RGB PNGs decoded (320 × 224 and
-192 × 144). The maximum of four measured marker reprojection errors rounded up
-to 0.185 px. Both native USD stages reopened and the edited red object's
-transform was verified. No sandboxes remained after cleanup. No real-room Modal
-reconstruction, live model run or Pi3X inference was tested.
+Each check used Isaac Sim 6.2 on one NVIDIA L40S. Both sandboxes shut down
+after the runs.
+
+**Synthetic smoke test** ([`9d0026d`](https://github.com/jasperjonkhans/aha-3d_isaac-migration/commit/9d0026de1d4a407533d8ac056d233efe941dd8b2)).
+Both RGB images decoded at their requested sizes (320 × 224 and 192 × 144).
+The largest of four marker reprojection errors was at most 0.185 px. Reopening
+both USD stages confirmed the edited object's transform. The test took 456
+seconds end to end under a 600-second sandbox limit. Wall time alone does
+not measure billable usage.
+
+**Real-room reconstruction** ([`8e6dd4c`](https://github.com/jasperjonkhans/aha-3d_isaac-migration/commit/8e6dd4c32a5b7652609c9661b16b9a8e3a3ab2a7)).
+The controller used a Pi3X bundle prepared locally. The Modal renderer
+returned five calibrated views per revision. The run finished with
+`status=ok`, and the same worker rendered a sixth view of the selected
+scene. A custom adapter routed geometry and appearance decisions to an
+active Codex session. The standard `codex app-server` workflow remains
+unverified end to end.
 
 ### Standalone Git-only smoke (#8)
 

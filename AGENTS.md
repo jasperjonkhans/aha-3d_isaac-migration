@@ -20,8 +20,9 @@ When a user asks to configure AHA-3D on their machine or launch a reconstruction
 
 ## Development
 
-- Keep this migration private. Keep room images, credentials, outputs and model transcripts out of source control.
-- Keep all machine-local paths in `configs/runtime.local.json` (git-ignored) or environment variables (`${ENV_VAR}`). Never commit machine-specific paths, checkpoints, or run outputs.
+- Keep real captures and their reconstructions, credentials, checkpoints, logs, model transcripts and run directories out of source control. The same privacy rules apply to issues and pull requests.
+- Public examples may include original synthetic images, calibration and selected reconstruction assets, such as a robot workcell. Document their provenance and remove local paths and metadata that could identify a user or machine.
+- Keep all machine-local paths in `configs/runtime.local.json` (git-ignored) or environment variables (`${ENV_VAR}`).
 - Write all new documentation, code, and filenames in English.
 - Run `python -m pytest -q tests` with `pytest` and `usd-core` installed in the host test environment. Keep `usd-core` out of Isaac's Python. See [verification](docs/SETUP.md#cpu-tests) for separate CPU and Kit checks.
 - Build the documentation locally with `python -m pip install -e ".[docs]"` and `mkdocs build --strict`.
