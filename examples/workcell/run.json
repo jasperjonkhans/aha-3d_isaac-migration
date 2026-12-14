@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "name": "robot_workcell",
+  "out": "runs/workcell",
+  "input": {
+    "frames": "examples/workcell/manifest.json",
+    "cameras": "examples/workcell/cameras.json"
+  },
+  "geometry": {
+    "object_coverage": "all",
+    "max_refinement_rounds": 1,
+    "task_instructions": "Reconstruct the static robot workcell in both views. The table surface is at Z = 0. Keep the arm, base, wrist, gripper fingers, four colored blocks and six tray pockets individually editable. Preserve the open space between the fingers and the orange block. Include the stop button and the shelf. Treat minor differences between the two synthetic images as observation noise."
+  },
+  "appearance": {
+    "enabled": true,
+    "mode": "full"
+  }
+}

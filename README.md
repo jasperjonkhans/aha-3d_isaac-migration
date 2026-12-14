@@ -1,111 +1,126 @@
-# AHA-3D for Isaac Sim 6.2
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="examples/workcell/hero-still.jpg">
+    <img alt="AHA-3D for Isaac Sim 6.2 · From RGB images to editable OpenUSD scenes. A camera moves around a reconstructed robot workcell." src="examples/workcell/hero.webp" width="100%">
+  </picture>
+</p>
 
-Reconstruct an indoor scene from calibrated photographs or video. A geometry
-agent proposes the room and furniture. Isaac Sim authors each proposal on a live
-OpenUSD stage and renders it with RTX from the source cameras. The agent reviews
-the photos beside the renders and selects an editable **`scene.usda`**. An
-optional appearance pass can improve the materials and lights.
+<p align="center">
+  <a href="examples/workcell/scene.usda?raw=1"><strong>Download the USD</strong></a> &nbsp; · &nbsp;
+  <a href="examples/workcell/">Explore the workcell</a> &nbsp; · &nbsp;
+  <a href="#quickstart">Quickstart</a> &nbsp; · &nbsp;
+  <a href="docs/SETUP.md#render-on-modal">Run on Modal</a> &nbsp; · &nbsp;
+  <a href="docs/index.md">Docs</a>
+</p>
 
-**No local RTX machine?** [Set up Modal rendering](docs/SETUP.md#render-on-modal)
-for a synthetic smoke or a prepared reconstruction. Preview offline; get the
-owner's approval before any paid run.
+**AHA-3D reconstructs an editable 3D scene from photographs or video.**
+It builds geometry in NVIDIA Isaac Sim 6.2, renders it from the original
+camera positions and uses the differences to refine the scene.
+Open the selected `scene.usda` to move a part, change a material or inspect a
+new camera angle.
 
-**Validation status.** The host CPU suite runs offline. One authorized
-[synthetic Modal RTX smoke](docs/SETUP.md#modal-verification) passed on Isaac Sim
-6.2 at commit `9d0026d`. Later Modal changes were tested offline only. Real-room
-reconstruction on Modal, hosted-model reconstruction and Pi3X inference remain
-unverified.
+## Two views, one workcell
 
-## Remote-agent handoff
+An open gripper hovers above an orange block. The tray has six recessed
+pockets. You can edit each finger, block and pocket independently.
 
-Keep this repository private. The original brief was to migrate [AHA-3D 1.0](https://github.com/KevinXu02/aha-3d)
-at [`90ce269`](https://github.com/jasperjonkhans/aha-3d_isaac-migration/commit/90ce2696e90eb328f1f4a5e2c945d3236a8eaa3f):
-keep Pi3X prep and calibrated-frame input, revise the room directly in native
-Isaac Sim, and select an editable USD using calibrated RTX evidence. No Blender
-intermediary or post-export converter. Use current `main` as the base. The
-orchestrator assigns interfaces and coordinates review; subagents document,
-test and merge their own PRs after review.
+<table>
+  <tr><th width="50%">Synthetic input</th><th width="50%">Reconstructed scene</th></tr>
+  <tr>
+    <td><a href="examples/workcell/front.png"><img alt="Front input showing the gripper above the rear orange block" src="examples/workcell/front.png" width="100%"></a></td>
+    <td><a href="examples/workcell/render-front.png"><img alt="Front render of the fitted arm, four blocks and tray" src="examples/workcell/render-front.png" width="100%"></a></td>
+  </tr>
+  <tr>
+    <td><a href="examples/workcell/oblique.png"><img alt="Oblique input showing the bench, shelf and red button" src="examples/workcell/oblique.png" width="100%"></a></td>
+    <td><a href="examples/workcell/render-oblique.png"><img alt="Oblique render from the second camera in the same USD scene" src="examples/workcell/render-oblique.png" width="100%"></a></td>
+  </tr>
+</table>
 
-## First reconstruction
+**111 editable objects** · **2 fitted cameras** · **16 lights** · **1 self-contained USD file**
 
-For local rendering, use a Linux machine with Python 3.11+, a licensed Isaac
-Sim 6.2 installation, a supported NVIDIA RTX GPU and an authenticated `codex` CLI. See
-[setup and verification](docs/SETUP.md) for separate host, Kit and optional
-Pi3X environments. **A live run uses GPU time and sends selected photos, camera
-data and comparison images to the configured model.** Requests may include
-absolute paths to those images. Choose a non-sensitive output path and check
-data permissions, model access and costs before running.
+The two inputs were generated with AI. AHA-3D used a custom Codex adapter
+for this run and authored the stage in Isaac Sim. Blender Cycles rendered the
+previews and camera move on the CPU. The arm stays still.
+[See how it was built and move the block →](examples/workcell/)
 
-### 1. Install the host CLI and create a profile
+## Quickstart
 
-From the checkout root, set `ISAAC_PYTHON` to the absolute path of Isaac's
-`python.sh` or its environment Python. Select a GPU index from `nvidia-smi`.
+Open [the saved scene](examples/workcell/scene.usda) in Isaac Sim or a USD
+viewer to inspect it immediately. To try the CLI, run these commands from
+the repository root on Linux with Python 3.11 or newer.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
-aha3d init --non-interactive --isaac-python "${ISAAC_PYTHON:?Set ISAAC_PYTHON}" --gpu 0 \
-  --scaffold-run runs/my_room/run.json
+
+aha3d check-config --modal --config examples/workcell/run.json
+aha3d run --modal --config examples/workcell/run.json --dry-run
 ```
 
-This creates [a machine profile](configs/runtime.example.json) at
-`configs/runtime.local.json` and [a scene configuration](configs/run.example.json)
-at `runs/my_room/run.json`. Reuse an existing profile by copying the scene
-template and editing `name`, `out` and `input`.
+These commands check the configuration and input paths, then print the plan
+**offline**. They require no GPU, Modal account or model credentials. The dry
+run does not render images.
 
-### 2. Choose one input
+### Run a reconstruction
 
-- **Prepared Pi3X bundle** — The scaffold points to `data/my_room/pi3x`. Keep
-  the original media at the path recorded in `inputs.json`.
-- **Raw video or one photo** — [Configure Pi3X](docs/SETUP.md#optional-pi3x-preparation)
-  and run `aha3d prep --video data/my_room.mp4 --out data/my_room/pi3x`.
-  For one photograph, use `--image data/my_room.jpg` in place of `--video data/my_room.mp4`.
-- **Calibrated frames** — Replace the entire `input` object with the
-  [frames and cameras example](docs/CONFIG.md#calibrated-frames). This path skips Pi3X.
+| Starting point | What to do |
+| --- | --- |
+| The included workcell | [Use the fitted cameras and run file](examples/workcell/#run-a-new-reconstruction) |
+| Calibrated images | [Provide a frame manifest and camera matrices](docs/CONFIG.md#calibrated-frames) |
+| A video or one photo | [Prepare the input with Pi3X](docs/SETUP.md#optional-pi3x-preparation) |
+| A prepared Pi3X bundle | [Pair the bundle with its original media](docs/CONFIG.md#prepared-pi3x-bundle) |
 
-### 3. Check and preview
+Live runs require an authenticated Codex CLI and a licensed Isaac Sim 6.2
+environment on [a local RTX GPU](docs/SETUP.md#configure-the-machine) or
+[Modal](docs/SETUP.md#render-on-modal). The model receives selected images,
+camera data and comparisons. Requests may include local paths. Review data
+permissions, model access and costs before launch. Paid Modal runs require
+owner approval and `--live`.
 
-```bash
-aha3d check-config --config runs/my_room/run.json
-aha3d run --config runs/my_room/run.json --stage geometry --object-coverage main --rounds 0 --dry-run
-```
+## How the review loop works
 
-These commands check configuration and print the plan without launching Kit or
-calling a model. To reconstruct the room and major furniture with one reviewed
-geometry revision, run the same command without `--dry-run`.
+1. **Build.** A geometry agent proposes objects, materials and lights from
+   calibrated views. Isaac Sim authors each validated proposal directly on
+   a fresh OpenUSD stage.
+2. **Compare.** The standard renderer captures RTX views through the source
+   cameras. The agent reviews each photograph, its render and a difference
+   image, then revises the geometry or keeps the best candidate.
+3. **Refine.** An optional appearance pass adjusts materials and lighting
+   with the geometry fixed. The reviewer can keep an earlier revision.
 
-```bash
-aha3d run --config runs/my_room/run.json --stage geometry --object-coverage main --rounds 0
-```
+Read the `scene` and `evidence` fields in [`<out>/isaac/result.json`](docs/PIPELINE.md#read-the-result)
+to find the selected stage and its comparisons. [Verified runs and scope](docs/SETUP.md#modal-verification)
+cover the RTX smoke test and a room reconstruction on Modal.
 
-### 4. Inspect the selected revision
+## Future work · Automated physics checks
 
-Open the `scene` path in `runs/my_room/isaac/result.json` in Isaac Sim. The
-`evidence` list links each source photo, RGB render and comparison image. The
-selected revision can be an earlier candidate. Save manual edits to a new file.
+Today the review loop checks geometry and appearance. The next step
+is to test whether a simulated robot can pick up the orange block and
+leave it in a tray pocket.
 
-To include appearance and allow one geometry refinement, run the scaffold
-defaults in a **fresh output directory**. Each run starts from the observations.
+- **Contact and support** — Detect interpenetration, floating parts and missing collision shapes.
+- **Stability** — Check mass, inertia and friction, then let the scene settle under gravity and measure drift.
+- **Pick and place** — Add articulated joints and a controller. Repeat the grasp, lift and release, and check that the block stays in the intended pocket.
 
-```bash
-aha3d run --config runs/my_room/run.json --out runs/my_room_full --dry-run
-aha3d run --config runs/my_room/run.json --out runs/my_room_full
-```
+The current stage has estimated dimensions and no simulated joints or collisions.
 
-## Guides
+## Documentation
 
-- [Setup and verification](docs/SETUP.md) covers installation, CPU tests and the synthetic Kit smoke.
-- [Configuration and CLI](docs/CONFIG.md) describes input formats, model settings and command overrides.
-- [Pipeline and outputs](docs/PIPELINE.md) explains revision selection and troubleshooting.
-- [USD scene contract](docs/ISAAC_SCENE.md) defines geometry, materials, lights and calibrated cameras.
-- [Agent-guided setup](docs/AGENT_GUIDE.md) shows how to configure a run with a coding agent.
+[Setup and verification](docs/SETUP.md) · [CLI and configuration](docs/CONFIG.md) ·
+[Pipeline and outputs](docs/PIPELINE.md) · [USD scene contract](docs/ISAAC_SCENE.md) ·
+[Agent guide](docs/AGENT_GUIDE.md)
 
-## Citation
+## Credits and license
 
-See the [original project](https://kevinxu02.github.io/real2sim-indoor-site/aha3d/)
-and [paper](https://arxiv.org/abs/2612.15487). If you use AHA-3D in your research,
-please cite the original authors.
+This project adapts [AHa-3D](https://github.com/KevinXu02/aha-3d) by
+Congrong Xu, Siyuan Bian and Jun Gao for Isaac Sim.
+[Project page](https://kevinxu02.github.io/real2sim-indoor-site/aha3d/) ·
+[Paper](https://arxiv.org/abs/2612.15487) ·
+[Upstream baseline](https://github.com/jasperjonkhans/aha-3d_isaac-migration/commit/90ce2696e90eb328f1f4a5e2c945d3236a8eaa3f)
+
+<details>
+<summary>Cite the original research</summary>
 
 ```bibtex
 @misc{xu2026aha3d3dbasedfeedbackrefinement,
@@ -119,8 +134,8 @@ please cite the original authors.
 }
 ```
 
-## License
+</details>
 
-Project-authored code and skills are licensed under the [Apache License 2.0](LICENSE).
-See [DISTRIBUTION.md](DISTRIBUTION.md) for scope and [THIRD_PARTY.md](THIRD_PARTY.md)
-for external models, runtimes and dependencies obtained separately.
+Project-authored code and assets are available under the [Apache License 2.0](LICENSE).
+See [NOTICE](NOTICE), [distribution terms](DISTRIBUTION.md) and
+[third-party requirements](THIRD_PARTY.md) for attribution and separate licenses.
