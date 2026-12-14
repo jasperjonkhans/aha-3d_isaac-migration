@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "name": "bench",
+  "out": "runs/bench",
+  "input": {
+    "frames": "examples/workcell/manifest.json",
+    "cameras": "examples/workcell/cameras.json"
+  },
+  "geometry": {
+    "object_coverage": "all",
+    "max_refinement_rounds": 1,
+    "task_instructions": "Reconstruct only the workstation from both views. Set the tabletop at Z = 0. Omit the entire robot, including its mounting flange, base, arm, cables, wrist and gripper. Extend the tabletop under the base and leave the mounting area clear. Keep the mat, four colored blocks, six tray pockets, stop button and shelf individually editable."
+  },
+  "appearance": {
+    "enabled": true,
+    "mode": "full"
+  }
+}

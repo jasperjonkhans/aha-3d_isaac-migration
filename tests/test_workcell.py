@@ -9,11 +9,15 @@ import pytest
 from aha3d import cli
 
 
-def test_workcell_preview_matches_saved_cameras(tmp_path, capsys):
+@pytest.mark.parametrize(('config', 'scene'), [
+    ('run.json', 'scene.usda'),
+    ('bench.json', 'bench.usda'),
+])
+def test_workcell_preview_matches_saved_cameras(tmp_path, capsys, config, scene):
     root = Path(__file__).resolve().parents[1]
     example = root / 'examples/workcell'
     assert cli.main(['--root', str(root), 'run', '--modal', '--dry-run',
-                     '--config', str(example / 'run.json'), '--out', str(tmp_path)]) == 0
+                     '--config', str(example / config), '--out', str(tmp_path)]) == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan['status'] == 'preview'
     inputs = cli._load_inputs(plan['input'], tmp_path)
@@ -22,7 +26,15 @@ def test_workcell_preview_matches_saved_cameras(tmp_path, capsys):
     pytest.importorskip('pxr')
     from pxr import Gf, Usd, UsdGeom
 
-    stage = Usd.Stage.Open(str(example / 'scene.usda'))
+    stage = Usd.Stage.Open(str(example / scene))
+    assert not stage.GetCompositionErrors()
+    if scene == 'bench.usda':
+        original = Usd.Stage.Open(str(example / 'scene.usda'))
+        expected = {p.GetName() for p in original.GetPrimAtPath('/World/Objects').GetChildren()
+                    if not p.GetName().startswith(('Arm_', 'Gripper_'))}
+        assert {p.GetName() for p in stage.GetPrimAtPath('/World/Objects').GetChildren()} == expected
+        assert not stage.GetPrimAtPath('/World/Robot')
+
     width, height = inputs.size
     for slot in range(len(inputs.frames)):
         camera = UsdGeom.Camera.Get(stage, f'/World/Cameras/view_{slot}')
