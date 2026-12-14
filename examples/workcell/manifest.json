@@ -1,0 +1,16 @@
+{
+  "size_wh": [
+    1536,
+    1024
+  ],
+  "frames": [
+    {
+      "source_frame": 0,
+      "path": "front.png"
+    },
+    {
+      "source_frame": 1,
+      "path": "oblique.png"
+    }
+  ]
+}

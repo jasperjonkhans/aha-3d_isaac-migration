@@ -1,6 +1,6 @@
 # AHA-3D for Isaac Sim 6.2
 
-Turn calibrated room images into an editable OpenUSD scene. AHA-3D uses Isaac
+Turn calibrated images into an editable OpenUSD scene. AHA-3D uses Isaac
 Sim to author geometry, cameras, materials and lights, then compares calibrated
 RTX renders against the source photographs. Each revision has its own USD file
 and evidence. A review selects the scene to keep.
@@ -9,6 +9,7 @@ and evidence. A review selects the scene to keep.
 
 | I have… | Next step |
 | --- | --- |
+| No input yet | [Explore the two-view robot workcell and edit its USD](https://github.com/jasperjonkhans/aha-3d_isaac-migration/tree/main/examples/workcell) |
 | A video or one photograph | [Install the host and prepare a Pi3X bundle](SETUP.md) |
 | A prepared bundle and its original media | [Check the bundle and source](CONFIG.md#prepared-pi3x-bundle) |
 | Calibrated RGB frames | [Supply a manifest and camera file](CONFIG.md#calibrated-frames) |
