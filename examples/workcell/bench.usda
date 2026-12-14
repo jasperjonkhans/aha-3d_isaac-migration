@@ -1,0 +1,68 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    doc = "Hide the synthetic arm and gripper so a robot can be mounted as a separate USD reference."
+    metersPerUnit = 1
+    subLayers = [@./scene.usda@]
+    upAxis = "Z"
+)
+
+over "World"
+{
+    over "Objects"
+    {
+        over "Arm_MountingFlange" (active = false) {}
+        over "Arm_BaseTurret" (active = false) {}
+        over "Arm_BaseBearing" (active = false) {}
+        over "Arm_BaseGasket" (active = false) {}
+        over "Arm_BaseYoke" (active = false) {}
+        over "Arm_ShoulderHub" (active = false) {}
+        over "Arm_ShoulderRidge" (active = false) {}
+        over "Arm_ShoulderInlay" (active = false) {}
+        over "Arm_ShoulderPivotBoot" (active = false) {}
+        over "Arm_UpperCollar" (active = false) {}
+        over "Arm_UpperJointSeal" (active = false) {}
+        over "Arm_UpperLink" (active = false) {}
+        over "Arm_ElbowFairing" (active = false) {}
+        over "Arm_ElbowHub" (active = false) {}
+        over "Arm_ElbowCover" (active = false) {}
+        over "Arm_ShoulderTrim" (active = false) {}
+        over "Arm_ShoulderCapSeat" (active = false) {}
+        over "Arm_ShoulderPlate" (active = false) {}
+        over "Arm_ElbowTrim" (active = false) {}
+        over "Arm_ElbowCapSeat" (active = false) {}
+        over "Arm_ElbowPlate" (active = false) {}
+        over "Arm_ElbowBellows" (active = false) {}
+        over "Arm_ElbowGusset" (active = false) {}
+        over "Arm_ElbowSeal" (active = false) {}
+        over "Arm_Forearm" (active = false) {}
+        over "Arm_ForearmPartingLine" (active = false) {}
+        over "Arm_ForearmCollar" (active = false) {}
+        over "Arm_WristHub" (active = false) {}
+        over "Arm_WristTrim" (active = false) {}
+        over "Arm_WristShell" (active = false) {}
+        over "Arm_WristYoke" (active = false) {}
+        over "Arm_RotationSpacer" (active = false) {}
+        over "Arm_RotationDrive" (active = false) {}
+        over "Arm_RotationSeal" (active = false) {}
+        over "Arm_ToolLink" (active = false) {}
+        over "Arm_ToolSeal" (active = false) {}
+        over "Arm_ToolTrim" (active = false) {}
+        over "Arm_ToolBearing" (active = false) {}
+        over "Arm_ToolFlange" (active = false) {}
+        over "Arm_ServiceCable" (active = false) {}
+        over "Arm_CableClips" (active = false) {}
+        over "Arm_CableFerrules" (active = false) {}
+        over "Arm_HexBolts" (active = false) {}
+        over "Arm_FastenerSockets" (active = false) {}
+        over "Gripper_Housing" (active = false) {}
+        over "Gripper_Slide_Left" (active = false) {}
+        over "Gripper_Finger_Left" (active = false) {}
+        over "Gripper_Slide_Right" (active = false) {}
+        over "Gripper_Finger_Right" (active = false) {}
+        over "Gripper_Fastener_0" (active = false) {}
+        over "Gripper_Inset_0" (active = false) {}
+        over "Gripper_Fastener_1" (active = false) {}
+        over "Gripper_Inset_1" (active = false) {}
+    }
+}
