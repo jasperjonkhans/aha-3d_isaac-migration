@@ -6,8 +6,10 @@ description: Configure and run AHA-3D in Isaac Sim 6.2 from a prepared Pi3X bund
 # AHA-3D setup and reconstruction
 
 Use the [setup guide](../../../docs/SETUP.md) and [configuration reference](../../../docs/CONFIG.md).
-Work from the checkout root. Keep the repository, inputs, profiles, model
-transcripts and outputs private. Preserve all originals and prior runs.
+Work from the checkout root. Preserve all originals and prior runs. Keep user
+captures, local profiles, credentials, model transcripts and run directories
+private. For public examples, share only curated synthetic assets with a
+documented source and no machine-specific paths.
 
 ## 1. Choose a renderer
 
