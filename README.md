@@ -43,6 +43,10 @@ for this run and authored the stage in Isaac Sim. Blender Cycles rendered the
 previews and camera move on the CPU. The arm stays still.
 [See how it was built and move the block →](examples/workcell/)
 
+The arm above is a static mock-up. For a known robot, reconstruct the
+workstation on its own and [add the robot from its URDF](docs/ISAAC_SCENE.md#add-a-robot-from-urdf)
+to keep its links, gripper and joints editable as a separate asset.
+
 ## Quickstart
 
 Open [the saved scene](examples/workcell/scene.usda) in Isaac Sim or a USD
