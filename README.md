@@ -25,7 +25,7 @@ An open gripper hovers above an orange block. The tray has six recessed
 pockets. You can edit each finger, block and pocket independently.
 
 <table>
-  <tr><th width="50%">Synthetic input</th><th width="50%">Reconstructed scene</th></tr>
+  <tr><th width="50%">Synthetic input</th><th width="50%">USD render</th></tr>
   <tr>
     <td><a href="examples/workcell/front.png"><img alt="Front input showing the gripper above the rear orange block" src="examples/workcell/front.png" width="100%"></a></td>
     <td><a href="examples/workcell/render-front.png"><img alt="Front render of the fitted arm, four blocks and tray" src="examples/workcell/render-front.png" width="100%"></a></td>
