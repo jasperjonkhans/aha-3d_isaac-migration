@@ -84,3 +84,40 @@ PYTHONPATH=src python -m pytest -q tests/test_isaac_scene.py
 ```
 
 This does not test the separate Kit/RTX render path.
+
+## Add a robot from URDF
+
+For a known robot, reconstruct the surroundings first. Capture the bench
+with the arm removed if possible. In `geometry.task_instructions`, ask for
+the work surface, fixtures and parts and explicitly exclude the robot.
+Use the [selected USD](PIPELINE.md#read-the-result) as the environment.
+
+1. In a separate Isaac Sim 6.2 stage, choose **File → Import** and select
+   the complete URDF, including the gripper. In the
+   [URDF importer](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/importer_exporter/ext_isaacsim_asset_importer_urdf.html),
+   resolve `package://` meshes with **ROS Package List**, choose **Base Type → Fixed**
+   for a bolted arm and set **USD Output** to a fresh directory. Leave
+   **Collision From Visuals** off when the URDF supplies collision shapes.
+2. Check the exported robot's default prim, base origin and joint pose.
+   Both stages must be Z-up in metres. The robot's links must inherit the
+   mount transform. Measure the mounting point in the scene's `/World` frame.
+3. From the repository root, use a **host** Python environment. Keep
+   `usd-core` out of Isaac's Python. Replace these paths and example coordinates
+   with your own.
+
+```bash
+python -m pip install usd-core
+python tools/isaac/compose_robot.py \
+    --scene runs/bench/scene.usda --robot data/panda/panda.usd \
+    --out runs/assembly/bench-with-panda.usda \
+    --xyz -0.35 0.10 0.82 --yaw-deg 90
+```
+
+Open the new layer in a USD viewer. It includes the environment as a sublayer,
+so all original camera paths still work. Edit `/World/Robot` to translate the
+mount in metres or rotate it around +Z in degrees. Its child `Model` references
+the robot's default prim and retains the imported transforms and joints.
+Keep the source layers, meshes and textures with the assembly in the same
+relative layout. The command leaves both inputs untouched and refuses to
+overwrite an output. Check clearances, joint limits, anchoring and contacts
+in simulation before relying on any motion. The helper only places the asset.
